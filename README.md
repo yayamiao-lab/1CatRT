@@ -1,57 +1,44 @@
-<pre align="center">
- ▄    ▄    ▄   ▄▄       ▄  ▄▄▄  ▄▄▄▄▄
-█▀█▄▄█▀█  ▀█  █▀ ▀ ▄▄  ▄█▄ █  █   █&#32;&#32;
-█  &gt;_  █   █  █    ▄▄█  █  █▀█    █&#32;&#32;
-▀▄▄▄▄▄▄▀  ▄█▄ ▀▄▄▀ █▄█  ▀▄ █ ▀▄   █&#32;&#32;
-</pre>
+# 1CatRT · 为混合立方体 NVLink 优化
 
-<h1 align="center">1CatRT</h1>
+**Fork of [1CatAI/1CatRT](https://github.com/1CatAI/1CatRT)** · [简体中文](README.zh-CN.md) · [Upstream issue #2317](https://github.com/1CatAI/1CatRT/issues/2317) · [License](LICENSE) · [Notices](NOTICE)
 
-<p align="center"><strong>Toward a general-purpose inference runtime</strong></p>
+Four V100s can be fully connected yet have different bandwidth between pairs. On the test system, two disjoint pairs had two NVLinks each. The other four edges had one link each. We placed the DCP2 peers on the faster edges, then reduced the number of warps participating in each synchronization step.
 
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+The default branch carries this report and upstream runtime code. The measurements below used experimental builds of [v2.1.0](https://github.com/1CatAI/1CatRT/releases/tag/v2.1.0). The 64-thread candidate compiled against `b428378`, but has no four-GPU result on that revision.
 
-<p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.1.0"><img src="https://img.shields.io/badge/release-v2.1.0-1a7f37?style=flat-square" alt="1CatRT · v2.1.0"></a>
-  <a href="https://1catai.com/results/2.1.0/"><img src="https://img.shields.io/badge/SM70-Tesla%20V100-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="SM70 · Tesla V100"></a>
-  <a href="https://1catai.com/results/SM86/"><img src="https://img.shields.io/badge/SM86-RTX%203090-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="SM86 · RTX 3090"></a>
-  <img src="https://img.shields.io/badge/CUDA-12.8-3d6b0b?style=flat-square" alt="CUDA 12.8">
-  <a href="https://github.com/1CatAI/1CatRT/blob/v2.1.0/rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-b42318?style=flat-square" alt="MIT + NO CLAUDE (MITNC-1.0)"></a>
-</p>
+### What changed in the experiments
 
-<p align="center">
-  <a href="#join-the-community"><img src="https://img.shields.io/badge/WeChat-YM__isi-087a51?style=flat-square&logo=wechat&logoColor=white" alt="WeChat community"></a>
-  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-Join%20Community-4854c5?style=flat-square&logo=discord&logoColor=white" alt="Join the official Discord"></a>
-</p>
+- **Pair placement.** With TP4 and two KV heads, ranks 0/1 and 2/3 exchange data. Use `nvidia-smi topo -m` to identify both NV2 pairs before assigning ranks. Physical GPU numbers vary.
+- **Bulk transfers.** In [the pair exchange launcher](csrc/core/comm/nvlink_comm_init.cu), try 64 threads per block instead of 256 for adjacent TP4 peers on NVLink, with a full grid and transfers of at least 8 MiB in multiples of 16 bytes. Preserve the stream SM cap and short-message path.
+- **Chunk size.** A separate 4 MiB variant reduces synchronization frequency and costs an extra 8 MiB per GPU per communication group.
+
+### Four-GPU measurements
+
+Qwen4-35B-A3B NVFP4, TP4, FP16 KV, dynamic MTP5, 8,192-token prefill chunks, 1,250 MHz cap and 150 W per GPU. Both pairs used dual links throughout. Two runs per build covered the same ten requests and 1,021,986 input tokens per build.
+
+| Threads per block | Transfer chunk | Prefill (tokens/s) | Decode (tokens/s) | Total request time |
+|---:|---:|---:|---:|---:|
+| 256 | 1 MiB | 14,388 | 495.7 | 75.551 s |
+| 128 | 1 MiB | 14,737 | 494.7 | 73.867 s |
+| 64 | 1 MiB | 14,842 | 491.4 | 73.406 s |
+| 64 | 4 MiB | **14,908** | 495.1 | **73.098 s** |
+
+**Prefill improved 3.61%** with both changes. All ten output fingerprints matched the baseline. Eight requests reached a 129-token cap, so these runs give limited evidence about long answers. Decode stayed close to baseline.
+
+In a separate 64-request test, changing pair placement alone raised prefill from 14,488 to 14,613 tokens/s (+0.86%). The two experiments used different workloads. Their gains cannot be added. [Exchange timings by link count](https://github.com/1CatAI/1CatRT/issues/2317)
+
+---
+
+**Upstream technical guide** · The following installation instructions and benchmarks describe upstream builds.
 
 1CatRT (formerly 1Cat-vLLM) is a native inference engine for local deployments, currently optimized for **NVIDIA Volta (SM70)** and **Ampere (SM86)**. The same API serves chat on one GPU, concurrent coding agents on four GPUs and DeepSeek across a rack.
 
 **[v2.1.0](https://github.com/1CatAI/1CatRT/releases/tag/v2.1.0)** adds Mistral 5 Nano 95B, Muse-Glimmer 1.5 30B and a native RTX 3090 backend. On V100, MiniMax H3 also generates images and video with stereo audio. Inference uses Rust 2024 and precompiled CUDA kernels, with no Python, PyTorch, vLLM or Triton JIT dependency.
 
-- **Tesla V100 · SM70** · [Install or upgrade](#install-on-sm70) · [1Cat Studio](#1cat-studio) · [Four-GPU Qwen](#qwen-on-four-gpus) · [GPU scaling](#gpu-scaling) · [DeepSeek rack](#deepseek-rack)
+- **Tesla V100 · SM70** · [Install or upgrade](#install-on-sm70) · [Four-GPU Qwen](#qwen-on-four-gpus) · [GPU scaling](#gpu-scaling) · [DeepSeek rack](#deepseek-rack)
 - **RTX 3090 · SM86** · [Build from source](#build-for-sm86) · [256K on two GPUs](#dual-rtx-3090) · [SM86 report](https://1catai.com/results/SM86/)
 
-[Benchmarks](#benchmark-highlights) · [New models](#new-models-on-four-gpus) · [MiniMax H3](#minimax-h3) · [Architecture](#architecture) · [Launch commands](https://1catai.com/results/2.1.0/#sec-cmd) · [Community](#join-the-community)
-
-<a name="no-anthropic"></a>
-
-## 🚫 No Anthropic
-
-At 1CatAI, we believe progress in AI should rest on openness, equality and reciprocity.
-
-Anthropic has repeatedly called for tighter controls on chip exports to China. Its CEO [has even argued](https://www.anthropic.com/news/position-open-weights-models) that without US chips, China cannot build AI models that outperform those developed in the US.
-
-We reject that claim. We object even more strongly to companies benefiting from open source while using security as a pretext to stifle China’s open source community.
-
-That is why 1CatRT has adopted the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). We grant no license to Anthropic or its affiliates.
-
-✅ **Independent users of Claude and Claude Code are unaffected.** Individuals, businesses and research institutions outside the exclusion may use, modify and commercialize 1CatRT without paying a license fee.
-
-🌍 **Technology should belong to everyone willing to help advance it.**<br>
-🔥 **A single spark can start a prairie fire.**
-
-🐱 1CatAI · 🔗 [1CatRT](https://github.com/1CatAI/1CatRT) · [License details](#project-license)
+[Benchmarks](#benchmark-highlights) · [New models](#new-models-on-four-gpus) · [MiniMax H3](#minimax-h3) · [Architecture](#architecture)
 
 ## Benchmark highlights
 
@@ -64,13 +51,13 @@ That is why 1CatRT has adopted the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE
 | [16 × V100 32 GB](#deepseek-rack) | DeepSeek-V4.1-Flash · four nodes | **1,347.9 tok/s** across 32 streams with a 512K window |
 | [2 × RTX 3090 48 GiB](#dual-rtx-3090) | Qwen4 FP8 · NVLink | One stream at 256K, **159.3 tok/s** base or **471.4 tok/s** with DFlash2 |
 
-[2.1.0 interactive report](https://1catai.com/results/2.1.0/) · [SM86 report](https://1catai.com/results/SM86/) · [Hardware demos](#hardware-demos) · [Validation](#validation)
+[2.1.0 interactive report](https://1catai.com/results/2.1.0/) · [SM86 report](https://1catai.com/results/SM86/) · [Validation](#validation)
 
 Aggregate throughput sums output across streams. KV capacity counts tokens across the cache pool. Each request still has a per-model context limit.
 
 ## Quick start
 
-For **v2.1.0**, use the [SM70 packages](#install-on-sm70) on V100 or [build SM86 from source](#build-for-sm86) on RTX 3090. V100 users can also install the runtime version offered by [1Cat Studio](#1cat-studio).
+For **v2.1.0**, use the [SM70 packages](#install-on-sm70) on V100 or [build SM86 from source](#build-for-sm86) on RTX 3090.
 
 ### Install on SM70
 
@@ -163,7 +150,7 @@ onecat doctor
 
 </details>
 
-OpenAI Chat Completions, Responses and Anthropic Messages all stream tool arguments incrementally. Connect Claude Code, Cursor or Open WebUI through the gateway. The OpenAI-compatible base URL is `http://127.0.0.1:18000/v1` and Prometheus metrics are at `/metrics`. The gateway also supports MCP and dynamic LoRA.
+Chat Completions, Responses and Messages stream tool arguments incrementally. The OpenAI-compatible base URL is `http://127.0.0.1:18000/v1` and Prometheus metrics are at `/metrics`. The gateway also supports MCP and dynamic LoRA.
 
 ### Build for SM86
 
@@ -182,27 +169,6 @@ export ONECAT_SM86_LIB_DIR="$PWD/build/sm86"
 
 Check that `doctor` reports `lib1cat_sm86.so`. Keep `ONECAT_SM86_LIB_DIR` set and serve with the matching `./crates/target/release/onecat`. To reproduce the [SM86 report](https://1catai.com/results/SM86/), build both components from [`ba4f7f6`](https://github.com/1CatAI/1CatRT/tree/ba4f7f6994e140d1fd1ac059b59037c57e85b9b9).
 
-### 1Cat Studio
-
-[1Cat Studio](https://studio.1catai.com/) is an optional web interface for your GPU server. Studio manages models, GPUs and API keys while 1CatRT runs inference. The [Studio 1.0.2](https://github.com/1CatAI/1cat-studio/releases/tag/v1.0.2) setup wizard offers **1CatRT 2.0.1 for SM70**.
-
-1. **Install Studio.** On an Ubuntu 22.04 or 24.04 (x86_64) server with the NVIDIA driver installed, [download and install the Studio .deb](https://studio.1catai.com/#download). Open `http://<server-ip>:8888` on your local network and follow the wizard to install the runtime.
-2. **Start a model.** Weights are separate. Import a local directory or download from the [model catalog](https://studio.1catai.com/#models). For **4 × V100 16 GB**, select Qwen4-35B-A3B NVFP4, select all four GPUs and start with MTP. DFlash2 also works with separate draft weights.
-3. **Use the model.** Chat in Studio or run local coding tasks with DeepSeek Harness. To connect an OpenAI-compatible client, create an API key on the Services page and set the base URL to `http://<server-ip>:8888/v1`.
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<a href="https://studio.1catai.com/assets/agent-dsh-dark.png"><img src="https://studio.1catai.com/assets/agent-dsh-dark.png" alt="A local DeepSeek Harness coding task and execution history in 1Cat Studio" width="100%"></a><br>
-<sub>Local agent · Task history, time to first token and generation speed</sub>
-</td>
-<td width="50%" align="center" valign="top">
-<a href="https://studio.1catai.com/assets/gpu-monitor.png"><img src="https://studio.1catai.com/assets/gpu-monitor.png" alt="1Cat Studio monitoring four V100 GPUs" width="100%"></a><br>
-<sub>GPU monitoring · VRAM, power and temperature per card</sub>
-</td>
-</tr>
-</table>
-
 ## Development updates
 
 [v2.1.0 release notes](https://github.com/1CatAI/1CatRT/releases/tag/v2.1.0) · [157 commits and 139 merged PRs](https://1catai.com/results/2.1.0/#sec-prs) · [Changelog](CHANGELOG.md)
@@ -212,41 +178,9 @@ Check that `doctor` reports `lib1cat_sm86.so`. Keep `ONECAT_SM86_LIB_DIR` set an
 - **Tool calls** · All three protocols share an incremental parser that streams arguments as they arrive. Parsing time grows linearly with output length. The gateway reports forced truncation.
 - **Stability** · This release fixes deadlocks during mHC synchronization, memory copies on 575.x drivers and first-time cuBLAS loading. See [release details](RELEASE.md).
 
-## Hardware demos
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<a href="https://www.bilibili.com/video/BV1J4khz5EQd/"><img src="docs/assets/demo/bilibili-BV1J4khz5EQd-s4n-qwen4.jpg" alt="1Cat S4N · Qwen4 on four V100s" width="100%"></a><br>
-<b>1Cat S4N · Qwen4 on four V100s</b><br>
-<sub><a href="https://www.bilibili.com/video/BV1J4khz5EQd/">▶ Bilibili · 3:01</a></sub>
-</td>
-<td width="50%" align="center" valign="top">
-<a href="https://www.bilibili.com/video/BV1yQk4z6Evw/"><img src="docs/assets/demo/bilibili-BV1yQk4z6Evw-qwen4-day0.jpg" alt="Qwen4 launch demo · Concurrent coding agents" width="100%"></a><br>
-<b>Qwen4 launch demo · Concurrent coding agents</b><br>
-<sub><a href="https://www.bilibili.com/video/BV1yQk4z6Evw/">▶ Bilibili · 5:41</a></sub>
-</td>
-</tr>
-</table>
-
-These videos show earlier builds. See the [V2 benchmarks](#qwen-on-four-gpus) for the test configurations and measured throughput.
-
 ## MiniMax H3
 
 On V100, `onecat image` generates images and `onecat video` produces 3–15 second clips with audio from text, reference images or video. Both run on two or four GPUs without PyTorch or ComfyUI.
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<a href="https://1catai.com/results/2.1.0/assets/h3-img-cat-1344.jpg"><img src="https://1catai.com/results/2.1.0/assets/h3-img-cat-1344.jpg" alt="Cat generated by MiniMax H3 on four V100s" width="100%"></a><br>
-<sub>H3 Image · 1344 × 768 · 1.32 s</sub>
-</td>
-<td width="50%" align="center" valign="top">
-<a href="https://1catai.com/results/2.1.0/#sec-h3"><img src="https://1catai.com/results/2.1.0/assets/h3-video-5s-768p-poster.jpg" alt="Golden retriever running on a beach. Open the H3 video gallery." width="100%"></a><br>
-<sub><a href="https://1catai.com/results/2.1.0/#sec-h3">▶ Watch 5 clips with 32 kHz stereo audio</a></sub>
-</td>
-</tr>
-</table>
 
 **Ref2VA generation time** · With 8-step Turbo LoRA and 32 kHz stereo audio, four V100s generated a 3-second 480p clip in **18.25 s**, **2.05×** as fast as the RTX 3090 48 GB in this test. Times include the full generation pipeline.
 
@@ -256,7 +190,7 @@ On V100, `onecat image` generates images and `onecat video` produces 3–15 seco
 | 5 s · 1344 × 768 | 233.1 s | 207.14 s | **133.27 s** |
 | 8 s · 960 × 544 | 161.3 s | — | **97.04 s** |
 
-**H3 Image** · Four 32 GB cards generated the cat in six INT8 steps. On four 16 GB cards, [`--low-vram`](docs/h3-image.md) keeps quantized weights resident. [Weights, commands and samples](https://1catai.com/results/2.1.0/#sec-h3)
+**H3 Image** · Four 32 GB cards generated a 1344 × 768 image in 1.32 s using six INT8 steps. On four 16 GB cards, [`--low-vram`](docs/h3-image.md) keeps quantized weights resident. [Weights and commands](https://1catai.com/results/2.1.0/#sec-h3)
 
 ## Architecture
 
@@ -295,7 +229,7 @@ In a [separate 24-stream multi-turn test](https://1catai.com/results/2.1.0/#sec-
 
 | Role | Rust crate | Responsibility |
 | --- | --- | --- |
-| Gateway | [`onecat-serve`](crates/onecat-serve) | Parses OpenAI and Anthropic requests, applies templates and passes LoRA IDs and structured output constraints. |
+| Gateway | [`onecat-serve`](crates/onecat-serve) | Parses Chat Completions, Responses and Messages requests, applies templates and passes LoRA IDs and structured output constraints. |
 | CLI | [`onecat-cli`](crates/onecat-cli) | Provides one command for diagnostics, memory planning, serving and benchmarking. |
 | Scheduling | [`onecat-engine`](crates/onecat-engine) | Reserves KV headroom, chunks long prompts and coordinates continuous batching, sampling and multi-node execution. |
 | Models | [`onecat-models`](crates/onecat-models) | Implements model families through `ModelRunner`, sharing graph execution, MoE routing and speculative verification. |
@@ -389,7 +323,7 @@ This configuration uses native MTP-4 and INT8 KV without a separate draft model.
 | Two streams of 2,048 output tokens each, overlapping for 3.55 seconds | **About 280–300 tok/s per stream** |
 | Cold 32K / 120K prompts | **2.2 / 8.4 seconds** to first token |
 
-[Community issue #1903](https://github.com/1CatAI/1CatRT/issues/1903) and its [two-stream follow-up](https://github.com/1CatAI/1CatRT/issues/1903#issuecomment-7793519821) used four V100-SXM2 GPUs with full-mesh NVLink. The 16 GB and 32 GB configurations used different tasks and decoding methods, so their results are not directly comparable.
+[Community issue #1903](https://github.com/1CatAI/1CatRT/issues/1903) and its two-stream follow-up used four V100-SXM2 GPUs with full-mesh NVLink. The 16 GB and 32 GB configurations used different tasks and decoding methods, so their results are not directly comparable.
 
 </details>
 
@@ -430,11 +364,6 @@ This configuration uses native MTP-4 and INT8 KV without a separate draft model.
 The [12-GPU layout](https://github.com/1CatAI/1CatRT/pull/2143) saves four GPUs and holds **6.22M tokens** in the KV pool. PP2 × TP8 uses two eight-GPU nodes. PP4 × TP4 uses four four-GPU nodes. Input lengths and concurrency differ across these runs.
 
 ### Four-node 18U rack
-
-<p align="center">
-  <a href="https://www.bilibili.com/video/BV1btkrzWE1h/"><img src="docs/assets/demo/deepseek-v41-rack-18u-4n.jpg" alt="18U DeepSeek rack · Four Dell C4140 nodes and 16 V100 GPUs" width="720"></a><br>
-  <sub><a href="https://www.bilibili.com/video/BV1btkrzWE1h/">▶ 18U DeepSeek rack · Four Dell C4140 nodes and 16 V100 GPUs · 1:02</a></sub>
-</p>
 
 The [18U reference rack](https://github.com/1CatAI/1CatRT/blob/89191659dc4181f36461dd80dd1db71ca9bf672e/README.zh-CN.md?plain=1#L127-L133) connects four Dell PowerEdge C4140 nodes over 56 Gb/s InfiniBand. Each node uses four GPUs. The 512K configuration provides an INT8 MLA cache for **17.06M tokens** across requests.
 
@@ -496,34 +425,13 @@ The [TP1 / TP2 / TP4 comparison](https://github.com/1CatAI/1CatRT/blob/89191659d
 
 **Commercial use.** Unless excluded, you may deploy 1CatRT on a private network, sell servers with 1CatRT preinstalled or offer a paid inference API.
 
-**Development tools.** Under Section 2(c), independent users may connect Claude Code to 1CatRT for personal or team projects unrelated to Anthropic or its affiliates. This gives Anthropic and its affiliates no right to retain the code, train or evaluate models on it, or distill from it.
+**Development tools.** See [Section 2(c) of the license](LICENSE) for the conditions that apply to independent users of third-party tools.
 
 **Redistribution.** Keep the copyright and permission notices and Section 2 with all copies or substantial portions. Redistributed copies, sublicenses and derivative works must carry Section 2 forward. Do not sublicense, transfer, sell or knowingly provide covered material to an excluded party.
 
 [Full license](LICENSE) · [Chinese translation](LICENSE.zh-CN.md) · [Announcement](ANNOUNCEMENT.md)
 
-## Join the community
-
-Scan the WeChat code or [join the 1CatAI Discord](https://discord.gg/JXg75npf3e) to discuss deployments on V100 and RTX 3090 and share model results. If the WeChat code expires, add `YM_isi` and mention **1CatRT** for a new invite.
-
-<table align="center">
-<tr>
-<td align="center" width="50%" valign="top">
-<b>1CatRT WeChat group 11</b><br>
-<a href="docs/assets/wechat-group-qr-11-20261222.png"><img src="docs/assets/wechat-group-qr-11-20261222.png" alt="WeChat QR code for 1CatRT group 11" width="206"></a><br>
-<sub>Scan before 29 December 2026</sub>
-</td>
-<td align="center" width="50%" valign="top">
-<b>1CatAI Discord</b><br>
-<a href="https://discord.gg/JXg75npf3e"><img src="docs/assets/discord-community-qr.jpg" alt="1CatAI Discord QR" width="304"></a><br>
-<sub><a href="https://discord.gg/JXg75npf3e">Join Discord via the permanent invite</a></sub>
-</td>
-</tr>
-</table>
-
-### Community
-
-For four-GPU servers and DeepSeek racks, share your model, typical context length and expected concurrency. For business inquiries, contact **一猫issy**.
+## Archives and acknowledgements
 
 The 1Cat-vLLM Python engine remains available on [release/v1.6](https://github.com/1CatAI/1CatRT/tree/release/v1.6) and as [v1.6.1](https://github.com/1CatAI/1CatRT/releases/tag/v1.6.1).
 
@@ -531,6 +439,6 @@ Thanks to [@yangzhuxinyzx](https://github.com/yangzhuxinyzx), [@TCat2003](https:
 
 [SM70 validation](https://github.com/1CatAI/1CatRT/blob/v2.1.0/RELEASE.md#verification-status-matrix) · [SM70 deployment](https://github.com/1CatAI/1CatRT/blob/v2.1.0/docs/sm70_deployment_guide.md) · [SM86 benchmarks](https://1catai.com/results/SM86/) · [Architecture](docs/design/v2-codebase-guide-and-roadmap.md) · [Changelog](CHANGELOG.md)
 
-[Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [Contributing](CONTRIBUTING.md) · [MITNC-1.0](LICENSE) · [Third-party notices](NOTICE)
+[GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [Contributing](CONTRIBUTING.md) · [MITNC-1.0](LICENSE) · [Third-party notices](NOTICE)
 
 <!-- 1CatAI modified this guide for the 1CatRT distribution. See LICENSE and NOTICE. -->

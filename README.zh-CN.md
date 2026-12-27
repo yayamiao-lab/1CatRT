@@ -1,57 +1,44 @@
-<pre align="center">
- ▄    ▄    ▄   ▄▄       ▄  ▄▄▄  ▄▄▄▄▄
-█▀█▄▄█▀█  ▀█  █▀ ▀ ▄▄  ▄█▄ █  █   █&#32;&#32;
-█  &gt;_  █   █  █    ▄▄█  █  █▀█    █&#32;&#32;
-▀▄▄▄▄▄▄▀  ▄█▄ ▀▄▄▀ █▄█  ▀▄ █ ▀▄   █&#32;&#32;
-</pre>
+# 1CatRT · 为混合立方体 NVLink 优化
 
-<h1 align="center">1CatRT</h1>
+**本仓库 Fork 自 [1CatAI/1CatRT](https://github.com/1CatAI/1CatRT)** · [English](README.md) · [上游 Issue #2317](https://github.com/1CatAI/1CatRT/issues/2317) · [许可证](LICENSE) · [第三方声明](NOTICE)
 
-<p align="center"><strong>迈向通用推理底座</strong></p>
+四张 V100 虽然两两直连，带宽却有差别。测试机上有两对互不重叠的 GPU 各由两条 NVLink 相连，另外四条边各有一条。我们先让 DCP2 在双链路上交换数据，再减少每次同步需要参与的 warp 数。
 
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+**版本范围**　默认分支保留上游运行时代码，新增这份报告。以下数据来自 [v2.1.0](https://github.com/1CatAI/1CatRT/releases/tag/v2.1.0) 的实验构建。64 线程方案已在 `b428378` 上通过目标文件编译，尚未在该版本完成四卡复测。
 
-<p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.1.0"><img src="https://img.shields.io/badge/release-v2.1.0-1a7f37?style=flat-square" alt="1CatRT · v2.1.0"></a>
-  <a href="https://1catai.com/results/2.1.0/"><img src="https://img.shields.io/badge/SM70-Tesla%20V100-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="SM70 · Tesla V100"></a>
-  <a href="https://1catai.com/results/SM86/"><img src="https://img.shields.io/badge/SM86-RTX%203090-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="SM86 · RTX 3090"></a>
-  <img src="https://img.shields.io/badge/CUDA-12.8-3d6b0b?style=flat-square" alt="CUDA 12.8">
-  <a href="https://github.com/1CatAI/1CatRT/blob/v2.1.0/rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-b42318?style=flat-square" alt="MIT + NO CLAUDE (MITNC-1.0)"></a>
-</p>
+### 实验改了什么
 
-<p align="center">
-  <a href="#加入社区"><img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E7%BE%A4-YM__isi-087a51?style=flat-square&logo=wechat&logoColor=white" alt="微信交流群"></a>
-  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-%E5%AE%98%E6%96%B9%E7%A4%BE%E5%8C%BA-4854c5?style=flat-square&logo=discord&logoColor=white" alt="Discord 官方社区"></a>
-</p>
+- **调整卡序。** TP4 配两个 KV 头时，逻辑卡 0 和 1、2 和 3 分别交换数据。先运行 `nvidia-smi topo -m` 找出两对 NV2，再分配逻辑卡号。物理编号因机器而异。
+- **减少大块交换的线程数。** 在[通信启动代码](csrc/core/comm/nvlink_comm_init.cu)里，对四卡 NVLink 相邻配对、网格完整、长度至少 8 MiB 且为 16 字节倍数的传输，尝试将每块线程数从 256 降到 64。保留流的 SM 上限和短消息路径。
+- **增大传输分块。** 另测 4 MiB 分块以减少同步次数，代价是每个通信组每卡多用 8 MiB 显存。
+
+### 四卡整机实测
+
+Qwen4-35B-A3B NVFP4，TP4、FP16 KV、动态 MTP5，预填充每块 8,192 token，频率上限 1,250 MHz、每卡 150 W。下表始终使用两对双链路。每种构建跑两轮，合计相同的 10 个请求、1,021,986 个输入 token。
+
+| 每块线程数 | 传输分块 | 预填充 token/s | 解码 token/s | 请求总耗时 |
+|---:|---:|---:|---:|---:|
+| 256 | 1 MiB | 14,388 | 495.7 | 75.551 秒 |
+| 128 | 1 MiB | 14,737 | 494.7 | 73.867 秒 |
+| 64 | 1 MiB | 14,842 | 491.4 | 73.406 秒 |
+| 64 | 4 MiB | **14,908** | 495.1 | **73.098 秒** |
+
+两项修改合用时，**预填充提高 3.61%**，解码速度接近基线。10 个请求的输出指纹逐一相同，其中 8 个触及 129 token 上限，长回答质量仍需单独验证。
+
+另一组 64 个请求只调整卡序，预填充从 14,488 升至 14,613 token/s（+0.86%）。两组实验负载不同，增幅不能相加。[单、双链路交换计时](https://github.com/1CatAI/1CatRT/issues/2317)
+
+---
+
+**上游技术文档** · 以下安装说明和基准数据对应上游构建。
 
 1CatRT（原 1Cat-vLLM）是面向本地部署的原生推理引擎，目前重点优化 **NVIDIA Volta（SM70）** 和 **Ampere（SM86）**。从单卡对话、四卡并发编程到多节点 DeepSeek 柜机，应用都能通过同一套 API 接入。
 
 **[v2.1.0](https://github.com/1CatAI/1CatRT/releases/tag/v2.1.0)** 新增 Mistral 5 Nano 95B、Muse-Glimmer 1.5 30B 和 RTX 3090 原生后端。V100 还可用 MiniMax H3 生成图像和带立体声的视频。推理使用 Rust 2024 和预编译 CUDA 内核，无需 Python、PyTorch、vLLM 或 Triton JIT。
 
-- **Tesla V100 · SM70**　[安装或升级](#sm70-安装) · [1Cat Studio](#1cat-studio) · [千问四卡机](#千问四卡机) · [单卡与双卡](#单卡与双卡对照) · [DeepSeek 柜机](#deepseek-柜机)
+- **Tesla V100 · SM70**　[安装或升级](#sm70-安装) · [千问四卡机](#千问四卡机) · [单卡与双卡](#单卡与双卡对照) · [DeepSeek 柜机](#deepseek-柜机)
 - **RTX 3090 · SM86**　[源码构建](#sm86-源码构建) · [双卡 256K 实测](#rtx-3090-双卡) · [专项报告](https://1catai.com/results/SM86/)
 
-[实测概览](#实测概览) · [四卡新模型](#四卡新模型) · [MiniMax H3](#minimax-h3) · [引擎架构](#引擎架构) · [启动命令生成器](https://1catai.com/results/2.1.0/#sec-cmd) · [加入社区](#加入社区)
-
-<a name="no-anthropic"></a>
-
-## 🚫 No Anthropic
-
-一猫相信，人工智能的进步应当建立在开放、平等和互惠的基础之上。
-
-Anthropic 多次主张加强对华芯片出口管制，其 CEO 甚至断言，没有美国芯片，中国就无法训练出比美国更强的 AI 模型。[（原文）](https://www.anthropic.com/news/position-open-weights-models)
-
-我们反对这种谬论，更反对一边享受开源社区的成果，一边以安全为名打压中国开源生态的做法。
-
-因此，1CatRT 正式采用 [MIT + NO CLAUDE（MITNC-1.0）协议](LICENSE)，拒绝向 Anthropic 及其关联实体授予使用许可。
-
-✅ **普通 Claude 和 Claude Code 用户不受影响。** 其他未被排除的个人、企业及科研机构仍可按协议免费使用、二次开发和商用。
-
-🌍 **技术应当属于所有愿意共同推动它进步的人。**<br>
-🔥 **星星之火，可以燎原。**
-
-🐱 一猫之下 · 1CatAI · 🔗 [1CatRT](https://github.com/1CatAI/1CatRT) · [许可说明](#项目许可)
+[实测概览](#实测概览) · [四卡新模型](#四卡新模型) · [MiniMax H3](#minimax-h3) · [引擎架构](#引擎架构)
 
 ## 实测概览
 
@@ -64,13 +51,13 @@ Anthropic 多次主张加强对华芯片出口管制，其 CEO 甚至断言，�
 | [16 × V100 32 GB](#deepseek-柜机) | DeepSeek-V4.1-Flash · 四节点 | 512K 窗口，32 路合计 **1,347.9 tok/s** |
 | [2 × RTX 3090 48 GiB](#rtx-3090-双卡) | Qwen4 FP8 · NVLink | 256K 输入，单路基础解码 **159.3 tok/s**，DFlash2 **471.4 tok/s** |
 
-[2.1.0 交互报告](https://1catai.com/results/2.1.0/) · [SM86 专项报告](https://1catai.com/results/SM86/) · [硬件演示](#实机演示) · [质量验收](#质量验收)
+[2.1.0 交互报告](https://1catai.com/results/2.1.0/) · [SM86 专项报告](https://1catai.com/results/SM86/) · [质量验收](#质量验收)
 
 并发吞吐是所有请求的输出总和。KV 容量表示缓存池能容纳的 token 总数，单个请求仍受模型窗口限制。
 
 ## 快速开始
 
-安装 **v2.1.0** 时，V100 使用 [SM70 发行包](#sm70-安装)，RTX 3090 使用 [SM86 源码构建](#sm86-源码构建)。V100 也可通过 [1Cat Studio](#1cat-studio) 部署向导提供的版本。
+安装 **v2.1.0** 时，V100 使用 [SM70 发行包](#sm70-安装)，RTX 3090 使用 [SM86 源码构建](#sm86-源码构建)。
 
 ### SM70 安装
 
@@ -163,7 +150,7 @@ onecat doctor
 
 </details>
 
-网关支持 OpenAI Chat Completions、Responses 和 Anthropic Messages。三种协议均可增量流式返回工具参数。Claude Code、Cursor 和 Open WebUI 可通过网关接入。OpenAI 兼容地址为 `http://127.0.0.1:18000/v1`，监控端点为 `/metrics`。另支持 MCP 和动态 LoRA。
+网关支持 Chat Completions、Responses 和 Messages 三种协议，均可流式返回工具参数。OpenAI 兼容地址为 `http://127.0.0.1:18000/v1`，监控端点为 `/metrics`。另支持 MCP 和动态 LoRA。
 
 ### SM86 源码构建
 
@@ -182,27 +169,6 @@ export ONECAT_SM86_LIB_DIR="$PWD/build/sm86"
 
 确认 `doctor` 显示 `lib1cat_sm86.so`。启动服务时使用本次构建的 `./crates/target/release/onecat`，并保留 `ONECAT_SM86_LIB_DIR`。要复现[专项报告](https://1catai.com/results/SM86/)，请将源码切换至 [`ba4f7f6`](https://github.com/1CatAI/1CatRT/tree/ba4f7f6994e140d1fd1ac059b59037c57e85b9b9) 并重新构建两者。
 
-### 1Cat Studio
-
-[1Cat Studio](https://studio.1catai.com/) 是可选的本地 Web 工作台。Studio 管理模型、显卡和 API 密钥，1CatRT 负责推理。[Studio 1.0.2](https://github.com/1CatAI/1cat-studio/releases/tag/v1.0.2) 的安装向导提供 **1CatRT 2.0.1（SM70）**。
-
-1. **安装工作台**　在已装 NVIDIA 驱动的 Ubuntu 22.04 / 24.04（x86_64）服务器上[下载并安装 Studio 的 .deb 包](https://studio.1catai.com/#download)。在局域网内打开 `http://<服务器IP>:8888`，按向导安装推理环境。
-2. **启动模型**　安装包不含权重。可导入本地目录，或从[模型库](https://studio.1catai.com/#models)下载。以 **4 × V100 16 GB** 为例，选择 Qwen4-35B-A3B NVFP4，勾选四张卡，使用 MTP 启动。另备草稿权重后也可选 DFlash2。
-3. **使用模型**　可直接对话，或在 DeepSeek Harness 中让本地 Agent 处理代码任务。要接入外部应用，在「服务」页创建 API Key，将 OpenAI 兼容客户端的地址设为 `http://<服务器IP>:8888/v1`。
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<a href="https://studio.1catai.com/assets/agent-dsh-dark.png"><img src="https://studio.1catai.com/assets/agent-dsh-dark.png" alt="1Cat Studio 中的 DeepSeek Harness 本地代码任务与执行记录" width="100%"></a><br>
-<sub>本地 Agent · 任务记录、首字延迟与生成速度</sub>
-</td>
-<td width="50%" align="center" valign="top">
-<a href="https://studio.1catai.com/assets/gpu-monitor.png"><img src="https://studio.1catai.com/assets/gpu-monitor.png" alt="1Cat Studio 的四卡 V100 监控面板" width="100%"></a><br>
-<sub>多卡监控 · 每张卡的显存、功率与温度</sub>
-</td>
-</tr>
-</table>
-
 ## 开发进展
 
 [v2.1.0 发布说明](https://github.com/1CatAI/1CatRT/releases/tag/v2.1.0) · [157 个提交与 139 个合并 PR](https://1catai.com/results/2.1.0/#sec-prs) · [更新日志](CHANGELOG.md)
@@ -212,41 +178,9 @@ export ONECAT_SM86_LIB_DIR="$PWD/build/sm86"
 - **工具调用**　三种协议共用增量解析器。参数边生成边发送，解析开销随输出长度线性增长。响应被强制截断时，网关会报告中断。
 - **稳定性**　修复 mHC 同步、575.x 驱动内存拷贝和 cuBLAS 首次加载时的死锁。详见[版本记录](RELEASE.md)。
 
-## 实机演示
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<a href="https://www.bilibili.com/video/BV1J4khz5EQd/"><img src="docs/assets/demo/bilibili-BV1J4khz5EQd-s4n-qwen4.jpg" alt="一猫之下 S4N · 四卡 V100 本地运行千问 4" width="100%"></a><br>
-<b>一猫之下 S4N · 四卡 V100 本地运行千问 4</b><br>
-<sub><a href="https://www.bilibili.com/video/BV1J4khz5EQd/">▶ 哔哩哔哩 · 3:01</a></sub>
-</td>
-<td width="50%" align="center" valign="top">
-<a href="https://www.bilibili.com/video/BV1yQk4z6Evw/"><img src="docs/assets/demo/bilibili-BV1yQk4z6Evw-qwen4-day0.jpg" alt="千问 4 首发适配 · 多路编程助手并发演示" width="100%"></a><br>
-<b>千问 4 首发适配 · 多路编程助手并发演示</b><br>
-<sub><a href="https://www.bilibili.com/video/BV1yQk4z6Evw/">▶ 哔哩哔哩 · 5:41</a></sub>
-</td>
-</tr>
-</table>
-
-以上视频为早期版本实机演示。当前文档的测试配置与吞吐数据见 [V2 四卡实测](#千问四卡机)。
-
 ## MiniMax H3
 
 在 V100 上，`onecat image` 可生成图片，`onecat video` 可根据文字、参考图或视频生成 3–15 秒的有声视频。支持 TP2 和 TP4，无需 PyTorch 或 ComfyUI。
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<a href="https://1catai.com/results/2.1.0/assets/h3-img-cat-1344.jpg"><img src="https://1catai.com/results/2.1.0/assets/h3-img-cat-1344.jpg" alt="MiniMax H3 在四张 V100 上生成的猫" width="100%"></a><br>
-<sub>H3 Image · 1344 × 768 · 1.32 秒</sub>
-</td>
-<td width="50%" align="center" valign="top">
-<a href="https://1catai.com/results/2.1.0/#sec-h3"><img src="https://1catai.com/results/2.1.0/assets/h3-video-5s-768p-poster.jpg" alt="海边奔跑的金毛犬，点击打开 H3 音视频样片" width="100%"></a><br>
-<sub><a href="https://1catai.com/results/2.1.0/#sec-h3">▶ 观看 5 段样片 · 32 kHz 立体声</a></sub>
-</td>
-</tr>
-</table>
 
 **Ref2VA 生成耗时** · 8 步 Turbo LoRA，含 32 kHz 立体声。生成 3 秒 480p 短片，四张 V100 用时 **18.25 秒**，与报告中的 RTX 3090 48 GB 相比提速 **2.05×**。
 
@@ -256,7 +190,7 @@ export ONECAT_SM86_LIB_DIR="$PWD/build/sm86"
 | 5 秒 · 1344 × 768 | 233.1 秒 | 207.14 秒 | **133.27 秒** |
 | 8 秒 · 960 × 544 | 161.3 秒 | — | **97.04 秒** |
 
-**H3 Image** · 四卡 32 GB 使用 6 步 INT8 生成上图。四卡 16 GB 可使用 [`--low-vram`](docs/h3-image.md) 保留量化权重。[权重、启动命令与样片](https://1catai.com/results/2.1.0/#sec-h3)
+**H3 Image** · 四卡 32 GB 使用 6 步 INT8 生成一张 1344 × 768 图片，耗时 1.32 秒。四卡 16 GB 可使用 [`--low-vram`](docs/h3-image.md) 保留量化权重。[权重和启动命令](https://1catai.com/results/2.1.0/#sec-h3)
 
 ## 引擎架构
 
@@ -295,7 +229,7 @@ onecat serve --model /models/Qwen3.8-Flash-Next-NVFP4 \
 
 | 职责 | Rust 模块 | 关键工作 |
 | --- | --- | --- |
-| 入口与网关 | [`onecat-serve`](crates/onecat-serve) | 处理 OpenAI 与 Anthropic 请求，渲染模板，传递 LoRA 标识和结构化输出约束。 |
+| 入口与网关 | [`onecat-serve`](crates/onecat-serve) | 处理 Chat Completions、Responses 和 Messages 请求，渲染模板，传递 LoRA 标识和结构化输出约束。 |
 | 入口与网关 | [`onecat-cli`](crates/onecat-cli) | 用同一个命令检查设备、规划显存、启动服务和压测。 |
 | 调度与执行 | [`onecat-engine`](crates/onecat-engine) | 为生成中的请求预留 KV 空间，按预算分块处理长输入，组织连续批处理、采样和多机流水线。 |
 | 模型与状态 | [`onecat-models`](crates/onecat-models) | 通过 ModelRunner 组织各家族的前向计算，按需复用图执行、MoE 路由与投机验证组件。 |
@@ -389,7 +323,7 @@ onecat serve --model /models/Qwen3.8-Flash-Next-NVFP4 \
 | 两路各生成 2,048 个 token，重叠 3.55 秒 | **每路约 280–300 tok/s** |
 | 首次读取 32K / 120K 输入，无前缀命中 | 首个 token 分别用时 **2.2 / 8.4 秒** |
 
-[社区测试 #1903](https://github.com/1CatAI/1CatRT/issues/1903) 与[双路补测](https://github.com/1CatAI/1CatRT/issues/1903#issuecomment-7793519821)使用四张通过 NVLink 全互联的 V100-SXM2。两组四卡测试的解码方式和任务不同，结果不能直接横比。
+[社区测试 #1903](https://github.com/1CatAI/1CatRT/issues/1903) 与同帖双路补测使用四张通过 NVLink 全互联的 V100-SXM2。两组四卡测试的解码方式和任务不同，结果不能直接横比。
 
 </details>
 
@@ -430,11 +364,6 @@ onecat serve --model /models/Qwen3.8-Flash-Next-NVFP4 \
 [12 卡方案](https://github.com/1CatAI/1CatRT/pull/2143)比 16 卡少用四张卡，KV 池可容纳 **622 万**个 token。PP2 × TP8 使用两个八卡节点，PP4 × TP4 使用四个四卡节点。三行测试的输入和并发数不同。
 
 ### 18U 四节点实测
-
-<p align="center">
-  <a href="https://www.bilibili.com/video/BV1btkrzWE1h/"><img src="docs/assets/demo/deepseek-v41-rack-18u-4n.jpg" alt="18U DeepSeek 柜机 · 4 台 Dell C4140 与 16 张 V100" width="720"></a><br>
-  <sub><a href="https://www.bilibili.com/video/BV1btkrzWE1h/">▶ 18U DeepSeek 柜机 · 4 台 Dell C4140 与 16 张 V100 · 1:02</a></sub>
-</p>
 
 [18U 参考方案](https://github.com/1CatAI/1CatRT/blob/89191659dc4181f36461dd80dd1db71ca9bf672e/README.zh-CN.md?plain=1#L127-L133)采用 4 台 Dell PowerEdge C4140，每台 4 张卡，节点间通过 56 Gb/s InfiniBand 互联。512K 配置下，INT8 MLA 缓存池可在多个请求间容纳 **1,706 万个 token**。
 
@@ -496,34 +425,13 @@ onecat serve --model /models/Qwen3.8-Flash-Next-NVFP4 \
 
 **商用与集成**　未被排除的用户可在企业内网部署 1CatRT、销售预装服务器或提供收费推理 API。
 
-**开发工具**　按第 2(c) 条，独立用户可用 Claude Code 连接 1CatRT，开发与 Anthropic 及其关联方无关的个人或团队项目。这不会赋予 Anthropic 或其关联方留存代码、训练、蒸馏或评测的权利。
+**开发工具**　独立用户使用第三方工具的适用条件和限制见 [LICENSE 第 2(c) 条](LICENSE)。
 
 **再分发**　作品副本或其实质部分须附版权声明、许可声明和第 2 条。再分发、再许可和衍生作品须延续第 2 条的限制。不得向被排除方再许可、转让、出售或在明知对方身份的情况下提供受限材料。
 
 [英文原文](LICENSE) · [中文参考译文](LICENSE.zh-CN.md) · [许可公告](ANNOUNCEMENT.zh-CN.md)
 
-## 加入社区
-
-扫码加入 **1CatRT 交流群 11**，或[加入 1CatAI 官方 Discord](https://discord.gg/JXg75npf3e)，交流 V100、RTX 3090 部署与模型适配。群码失效后，可添加微信 `YM_isi`，备注 **1CatRT** 获取邀请。
-
-<table align="center">
-<tr>
-<td align="center" width="50%" valign="top">
-<b>1CatRT 交流群 11</b><br>
-<a href="docs/assets/wechat-group-qr-11-20261222.png"><img src="docs/assets/wechat-group-qr-11-20261222.png" alt="1CatRT 交流群 11 微信二维码" width="206"></a><br>
-<sub>请在 2026 年 12 月 29 日前扫码</sub>
-</td>
-<td align="center" width="50%" valign="top">
-<b>1CatAI 官方 Discord</b><br>
-<a href="https://discord.gg/JXg75npf3e"><img src="docs/assets/discord-community-qr.jpg" alt="1CatAI 官方 Discord QR" width="304"></a><br>
-<sub><a href="https://discord.gg/JXg75npf3e">通过长期邀请加入 Discord</a></sub>
-</td>
-</tr>
-</table>
-
-### 选型与社区
-
-咨询选型时，请注明目标模型、常用上下文长度和预计并发数。商务合作请联系 **一猫issy**。
+## 归档与致谢
 
 旧版 Python 引擎已归档至 [release/v1.6](https://github.com/1CatAI/1CatRT/tree/release/v1.6)，仍可下载 [v1.6.1](https://github.com/1CatAI/1CatRT/releases/tag/v1.6.1)。
 
@@ -531,6 +439,6 @@ onecat serve --model /models/Qwen3.8-Flash-Next-NVFP4 \
 
 [SM70 模型验收](https://github.com/1CatAI/1CatRT/blob/v2.1.0/RELEASE.md#verification-status-matrix) · [SM70 部署指南](https://github.com/1CatAI/1CatRT/blob/v2.1.0/docs/sm70_deployment_guide.md) · [SM86 报告](https://1catai.com/results/SM86/) · [架构与源码](docs/design/v2-codebase-guide-and-roadmap.md) · [更新日志](CHANGELOG.md)
 
-[Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [贡献指南](CONTRIBUTING.md) · [MITNC-1.0](LICENSE) · [第三方声明](NOTICE)
+[GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [贡献指南](CONTRIBUTING.md) · [MITNC-1.0](LICENSE) · [第三方声明](NOTICE)
 
 <!-- 1CatAI modified this guide for the 1CatRT distribution. See LICENSE and NOTICE. -->
