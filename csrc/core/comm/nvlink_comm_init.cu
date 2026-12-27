@@ -581,6 +581,38 @@ __global__ __launch_bounds__(256, 2) void p2p_pair_exchange_kernel(
   if (threadIdx.x == 0) *gen_ptr = 1u;
 }
 
+// Only the SM70 build opts in. Keep both peers on the same layout: no
+// decisions based on local addresses or whether self_dst is present.
+#if defined(ONECAT_SM70_DCP_BULK_MIB)
+constexpr int kDcpMiB = ONECAT_SM70_DCP_BULK_MIB;
+#else
+constexpr int kDcpMiB = 0;
+#endif
+static_assert(kDcpMiB == 0 || kDcpMiB == 1 || kDcpMiB == 4);
+static_assert(kPairChunkBytes == (1u << 20) && kPairSlotBytes >= kAgLlOff + kAgLlBytes);
+constexpr size_t kWideChunk = 4 * kPairChunkBytes;
+
+constexpr bool dcp_group(int world, bool nvlink) {
+  return kDcpMiB != 0 && world == 4 && nvlink;
+}
+
+// Chunk count and stripe width must be independent of the local stream's
+// SM count. As in the original per-CTA handshake, peers must use matching
+// grid sizes. The launcher still caps the grid for partitioned streams.
+constexpr bool tune_pair(int world, bool nvlink, int self, int peer, size_t n) {
+  return dcp_group(world, nvlink) && peer == (self ^ 1) &&
+         n >= 8 * kPairChunkBytes && (n & 15u) == 0u;
+}
+
+static_assert(!tune_pair(4, true, 0, 1, 8 * kPairChunkBytes - 16));
+static_assert(!tune_pair(4, true, 0, 1, 8 * kPairChunkBytes + 1));
+static_assert(!tune_pair(8, true, 0, 1, 8 * kPairChunkBytes));
+static_assert(!tune_pair(4, false, 0, 1, 8 * kPairChunkBytes));
+static_assert(!tune_pair(4, true, 0, 2, 8 * kPairChunkBytes));
+static_assert(tune_pair(4, true, 3, 2, 8 * kPairChunkBytes) == (kDcpMiB != 0));
+
+// The optional extension starts beyond all legacy bulk, LL and all-gather data.
+template <size_t Chunk, size_t Base>
 __global__ __launch_bounds__(256, 2) void p2p_pair_exchange_bulk_kernel(
     const P2PDevTable* __restrict__ tbl, const uint8_t* __restrict__ send_buf,
     uint8_t* __restrict__ recv_buf, uint8_t* __restrict__ self_dst,
@@ -589,20 +621,20 @@ __global__ __launch_bounds__(256, 2) void p2p_pair_exchange_bulk_kernel(
   const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   const bool copy_self = (self_dst != nullptr && self_dst != send_buf);
-  size_t prev_off = 0, prev_chunk = (nbytes > kPairChunkBytes) ? kPairChunkBytes : nbytes;
+  size_t prev_off = 0, prev_chunk = (nbytes > Chunk) ? Chunk : nbytes;
   uint32_t prev_slot = cur_gen & 1u;
-  p2p_pair_push(static_cast<uint8_t*>(tbl->pair_buf[prev_slot][peer]), send_buf, copy_self ? self_dst : nullptr, copy_self, prev_chunk, tid, stride);
+  p2p_pair_push(static_cast<uint8_t*>(tbl->pair_buf[prev_slot][peer]) + Base, send_buf, copy_self ? self_dst : nullptr, copy_self, prev_chunk, tid, stride);
   p2p_pair_barrier(tbl, prev_slot, self, peer, cur_gen);
-  for (size_t off = kPairChunkBytes; off < nbytes; off += kPairChunkBytes) {
+  for (size_t off = Chunk; off < nbytes; off += Chunk) {
     ++cur_gen;
     const uint32_t slot = cur_gen & 1u;
-    const size_t chunk = (nbytes - off > kPairChunkBytes) ? kPairChunkBytes : (nbytes - off);
-    p2p_pair_push_drain(static_cast<uint8_t*>(tbl->pair_buf[slot][peer]), send_buf + off, copy_self ? (self_dst + off) : nullptr, copy_self, chunk,
-                        recv_buf + prev_off, static_cast<const uint8_t*>(tbl->pair_buf[prev_slot][self]), prev_chunk, tid, stride);
+    const size_t chunk = (nbytes - off > Chunk) ? Chunk : (nbytes - off);
+    p2p_pair_push_drain(static_cast<uint8_t*>(tbl->pair_buf[slot][peer]) + Base, send_buf + off, copy_self ? (self_dst + off) : nullptr, copy_self, chunk,
+                        recv_buf + prev_off, static_cast<const uint8_t*>(tbl->pair_buf[prev_slot][self]) + Base, prev_chunk, tid, stride);
     p2p_pair_barrier(tbl, slot, self, peer, cur_gen);
     prev_off = off; prev_chunk = chunk; prev_slot = slot;
   }
-  p2p_pair_drain(recv_buf + prev_off, static_cast<const uint8_t*>(tbl->pair_buf[prev_slot][self]), prev_chunk, tid, stride);
+  p2p_pair_drain(recv_buf + prev_off, static_cast<const uint8_t*>(tbl->pair_buf[prev_slot][self]) + Base, prev_chunk, tid, stride);
   p2p_commit_counter(tbl->pair_gen, tbl->pair_done_counter, cur_gen);
 }
 
@@ -611,7 +643,11 @@ __global__ __launch_bounds__(256, 2) void p2p_pair_exchange_bulk_kernel(
 static void preload_comm_init_module(int world_size) {
   cudaFuncAttributes attr{};
   (void)cudaFuncGetAttributes(&attr, p2p_pair_exchange_kernel);
-  (void)cudaFuncGetAttributes(&attr, p2p_pair_exchange_bulk_kernel);
+  (void)cudaFuncGetAttributes(&attr, p2p_pair_exchange_bulk_kernel<kPairChunkBytes, 0>);
+  if constexpr (kDcpMiB == 4) {
+    if (world_size == 4)
+      (void)cudaFuncGetAttributes(&attr, p2p_pair_exchange_bulk_kernel<kWideChunk, kPairSlotBytes>);
+  }
   auto touch = [&]<int W>() {
     (void)cudaFuncGetAttributes(&attr, p2p_device_barrier_kernel<W>);
     (void)cudaFuncGetAttributes(&attr, p2p_broadcast_push_kernel<W>);
@@ -656,7 +692,15 @@ OnecatStatus p2p_pair_exchange(OnecatComm comm, const void* send_buf,
       p2p_pair_exchange_kernel<<<kPairLlBlocks, 256, 0, cu_stream>>>(g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
     } else {
       const int bulk_blocks = std::max<int>(1, std::min<int>(kPairBulkBlocks, stream_sms));
-      p2p_pair_exchange_bulk_kernel<<<bulk_blocks, 256, 0, cu_stream>>>(g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
+      const bool tuned = tune_pair(g.world_size, comm->has_nvlink_p2p, self, peer_rank, nbytes);
+      if (kDcpMiB == 4 && tuned) {
+        p2p_pair_exchange_bulk_kernel<kWideChunk, kPairSlotBytes><<<bulk_blocks, 64, 0, cu_stream>>>(
+            g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
+      } else {
+        const int threads = tuned ? 64 : 256;
+        p2p_pair_exchange_bulk_kernel<kPairChunkBytes, 0><<<bulk_blocks, threads, 0, cu_stream>>>(
+            g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
+      }
     }
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
@@ -1277,6 +1321,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     return ONECAT_OK;
   };
   const bool is_nvlink_fast = (all_p2p && native_atomic_mesh) || dual_island_p2p;
+  const size_t pair_slot_bytes = onecat::comm::kPairSlotBytes +
+      (onecat::comm::kDcpMiB == 4 && onecat::comm::dcp_group(world_size, is_nvlink_fast)
+           ? onecat::comm::kWideChunk : 0u);
   const OnecatCommTransport resolved_transport =
       (all_p2p && native_atomic_mesh) ? ONECAT_COMM_TRANSPORT_NVLINK_MESH
       : dual_island_p2p               ? ONECAT_COMM_TRANSPORT_NVLINK_DUAL_ISLAND
@@ -1308,7 +1355,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       if (alloc_dev_comm) {
         OnecatStatus st = alloc_shared(&group->stage_in[s][r], onecat::comm::kStageSlotBytes, 0, false);
         if (st == ONECAT_OK) st = alloc_shared(&group->stage_out[s][r], onecat::comm::kStageSlotBytes, 0, false);
-        if (st == ONECAT_OK) st = alloc_shared(&group->pair_buf[s][r], onecat::comm::kPairSlotBytes, 0, true);
+        if (st == ONECAT_OK) st = alloc_shared(&group->pair_buf[s][r], pair_slot_bytes, 0, true);
         if (st == ONECAT_OK && alloc_push) st = alloc_shared(&group->push_buf[s][r], push_slot_bytes, 0x7F, true);
         if (st == ONECAT_OK && alloc_ll_ar) st = alloc_shared(&group->ll_ar_buf[s][r], ll_ar_slot_bytes, 0xFF, true);
         if (st == ONECAT_OK) st = alloc_shared(&group->ready_flags[s][r], flag_bytes, 0, true);

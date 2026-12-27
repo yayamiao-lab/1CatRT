@@ -4,13 +4,17 @@
 
 Four V100s can be fully connected yet have different bandwidth between pairs. On the test system, two disjoint pairs had two NVLinks each. The other four edges had one link each. We placed the DCP2 peers on the faster edges, then reduced the number of warps participating in each synchronization step.
 
-The default branch carries this report and upstream runtime code. The measurements below used experimental builds of [v2.1.0](https://github.com/1CatAI/1CatRT/releases/tag/v2.1.0). The 64-thread candidate compiled against `b428378`, but has no four-GPU result on that revision.
+**The default `main` branch includes the SM70 bulk-transfer changes.** A source build of this fork uses 64 threads per block with 1 MiB chunks on eligible transfers. Upstream binaries omit these changes. The four-GPU numbers below come from v2.1.0 experiments. See the report for validation of this port.
 
-### What changed in the experiments
+[Full tuning report and commands (中文)](docs/mixed-nvlink.md) · [Launcher](csrc/core/comm/nvlink_comm_init.cu) · [Four-GPU test](csrc/sm70/tests/test_dcp_pair.cu)
+
+Fix the dual-link pairs first, vary block width next, then weigh larger chunks against memory use. Check exchanged bytes, guard regions and synchronization counters before timing complete requests. Both peers require the same build, message order and matching communication grids.
+
+### Build options and fallback
 
 - **Pair placement.** With TP4 and two KV heads, ranks 0/1 and 2/3 exchange data. Use `nvidia-smi topo -m` to identify both NV2 pairs before assigning ranks. Physical GPU numbers vary.
-- **Bulk transfers.** In [the pair exchange launcher](csrc/core/comm/nvlink_comm_init.cu), try 64 threads per block instead of 256 for adjacent TP4 peers on NVLink, with a full grid and transfers of at least 8 MiB in multiples of 16 bytes. Preserve the stream SM cap and short-message path.
-- **Chunk size.** A separate 4 MiB variant reduces synchronization frequency and costs an extra 8 MiB per GPU per communication group.
+- **Default `1`.** For TP4 NVLink peers paired by rank XOR 1, use 64 instead of 256 threads for transfers of at least 8 MiB in multiples of 16 bytes. Keep the original grid cap, 1 MiB chunks and short-message path.
+- **Options `4` and `0`.** Configure CMake with `-DONECAT_SM70_DCP_BULK_MIB=4` for fewer synchronizations at an extra 8 MiB per GPU per group. Use `0` to restore upstream dispatch. Rebuild and load the matching library.
 
 ### Four-GPU measurements
 

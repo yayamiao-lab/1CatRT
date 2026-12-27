@@ -71,6 +71,15 @@ add_library(1cat_sm70 SHARED
   ${ONECAT_SM70_KERNEL_SRCS}
 )
 
+# This fork tunes only the Volta launcher. 0 restores upstream dispatch.
+set(ONECAT_SM70_DCP_BULK_MIB "1" CACHE STRING "DCP pair chunk in MiB (0=stock, 1=64 threads, 4=extra 8 MiB per GPU)")
+set_property(CACHE ONECAT_SM70_DCP_BULK_MIB PROPERTY STRINGS 0 1 4)
+if(NOT ONECAT_SM70_DCP_BULK_MIB MATCHES "^(0|1|4)$")
+  message(FATAL_ERROR "ONECAT_SM70_DCP_BULK_MIB must be 0, 1 or 4")
+endif()
+set_property(SOURCE "${ONECAT_CORE_DIR}/comm/nvlink_comm_init.cu" APPEND PROPERTY
+  COMPILE_DEFINITIONS "ONECAT_SM70_DCP_BULK_MIB=${ONECAT_SM70_DCP_BULK_MIB}")
+
 set_target_properties(1cat_sm70 PROPERTIES
   OUTPUT_NAME "1cat_sm70"
   CUDA_ARCHITECTURES "70"
@@ -104,6 +113,12 @@ target_link_libraries(1cat_sm70 PRIVATE
   pthread
   dl
 )
+
+# Explicit opt-in: never reserve four GPUs during a routine test run.
+add_executable(test_dcp_pair EXCLUDE_FROM_ALL tests/test_dcp_pair.cu)
+target_include_directories(test_dcp_pair PRIVATE "${ONECAT_CORE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(test_dcp_pair PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+target_link_libraries(test_dcp_pair PRIVATE 1cat_sm70 CUDA::cudart pthread)
 
 # ---- CTest Unit, Precision & Roofline Suite ----
 enable_testing()
