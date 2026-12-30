@@ -6,6 +6,11 @@ Four V100s can be fully connected yet have different bandwidth between pairs. On
 
 **The default `main` branch includes the SM70 bulk-transfer changes.** A source build of this fork uses 64 threads per block with 1 MiB chunks on eligible transfers. Upstream binaries omit these changes. The four-GPU numbers below come from v2.1.0 experiments. See the report for validation of this port.
 
+```bash
+git clone --depth 1 https://github.com/yayamiao-lab/1CatRT-HybridCube-NVLink.git
+cd 1CatRT-HybridCube-NVLink
+```
+
 [Full tuning report and commands (中文)](docs/mixed-nvlink.md) · [Launcher](csrc/core/comm/nvlink_comm_init.cu) · [Four-GPU test](csrc/sm70/tests/test_dcp_pair.cu)
 
 Fix the dual-link pairs first, vary block width next, then weigh larger chunks against memory use. Check exchanged bytes, guard regions and synchronization counters before timing complete requests. Both peers require the same build, message order and matching communication grids.
@@ -33,7 +38,7 @@ In a separate 64-request test, changing pair placement alone raised prefill from
 
 ---
 
-**Upstream technical guide** · The following installation instructions and benchmarks describe upstream builds.
+**Upstream technical guide** · The SM70 source build below uses this fork. Other installation instructions and benchmarks refer to upstream builds.
 
 1CatRT (formerly 1Cat-vLLM) is a native inference engine for local deployments, currently optimized for **NVIDIA Volta (SM70)** and **Ampere (SM86)**. The same API serves chat on one GPU, concurrent coding agents on four GPUs and DeepSeek across a rack.
 
@@ -136,11 +141,11 @@ docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
   1catrt:2.1.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
 ```
 
-**Build from source** · Use CUDA Toolkit 12.8, CMake 3.20+, Ninja, GCC with C++20 and Rust 1.95.0.
+**Build the optimized SM70 backend from this fork** · Use CUDA Toolkit 12.8, CMake 3.20+, Ninja, GCC with C++20 and Rust 1.95.0.
 
 ```bash
-git clone --depth 1 --branch v2.1.0 https://github.com/1CatAI/1CatRT.git
-cd 1CatRT
+git clone --depth 1 https://github.com/yayamiao-lab/1CatRT-HybridCube-NVLink.git
+cd 1CatRT-HybridCube-NVLink
 
 cmake -S csrc/sm70 -B build/cpp -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70

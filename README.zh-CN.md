@@ -6,6 +6,11 @@
 
 **默认分支 `main` 已包含 SM70 大块交换优化。** 从本仓库编译时默认每块 64 线程、分块 1 MiB。上游预编译包不含本修改。下表的四卡数据来自 v2.1.0 实验构建，当前移植版的验证范围见报告。
 
+```bash
+git clone --depth 1 https://github.com/yayamiao-lab/1CatRT-HybridCube-NVLink.git
+cd 1CatRT-HybridCube-NVLink
+```
+
 [完整调优报告与复现命令](docs/mixed-nvlink.md) · [通信实现](csrc/core/comm/nvlink_comm_init.cu) · [四卡回归测试](csrc/sm70/tests/test_dcp_pair.cu)
 
 先固定双链路配对，再单独改变线程数，最后评估分块与显存的取舍。先验收交换字节、保护区和同步计数，再看整机等待时间。两端须使用同一构建、相同消息顺序和匹配的通信网格。
@@ -33,7 +38,7 @@ Qwen4-35B-A3B NVFP4，TP4、FP16 KV、动态 MTP5，预填充每块 8,192 token�
 
 ---
 
-**上游技术文档** · 以下安装说明和基准数据对应上游构建。
+**上游技术文档** · 除标明本 fork 的 SM70 源码构建步骤外，以下安装说明和基准数据对应上游构建。
 
 1CatRT（原 1Cat-vLLM）是面向本地部署的原生推理引擎，目前重点优化 **NVIDIA Volta（SM70）** 和 **Ampere（SM86）**。从单卡对话、四卡并发编程到多节点 DeepSeek 柜机，应用都能通过同一套 API 接入。
 
@@ -136,11 +141,11 @@ docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
   1catrt:2.1.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
 ```
 
-**源码构建** · 需要 CUDA Toolkit 12.8、CMake 3.20+、Ninja、GCC C++20 和 Rust 1.95.0。
+**从本 fork 构建 SM70 优化版** · 需要 CUDA Toolkit 12.8、CMake 3.20+、Ninja、GCC C++20 和 Rust 1.95.0。
 
 ```bash
-git clone --depth 1 --branch v2.1.0 https://github.com/1CatAI/1CatRT.git
-cd 1CatRT
+git clone --depth 1 https://github.com/yayamiao-lab/1CatRT-HybridCube-NVLink.git
+cd 1CatRT-HybridCube-NVLink
 
 cmake -S csrc/sm70 -B build/cpp -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
