@@ -22,7 +22,7 @@ fn make_v100(id: i32, nvlink_mask: u32) -> DeviceInfo {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * GIB,
-        free_vram_bytes: 31 * GIB,
+        free_vram_bytes: Some(31 * GIB),
         nvlink_peers_mask: nvlink_mask,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".to_string(),
@@ -145,6 +145,17 @@ fn resolves_qwen4_moe_fp8_tp4_acceleration() {
     assert_eq!(p.spec_draft_steps, 7);
     assert!(p.spec.reason.contains("L0/L1-39 (40L)"));
     assert!(p.spec.reason.contains("dynamic K<=7"));
+
+    // A chat prompt ends up to 32 tokens after the checkpoint at its last turn. A prompt pass may run
+    // that far past it with DFlash2, and any distance with native MTP, which keeps no draft window.
+    let qwen4 = ModelFamily::Qwen4Moe;
+    assert_eq!(qwen4.max_rows_after_saved_state(Some(&p)), 32);
+    let native_mtp = AccelerationProfile {
+        spec: AccelDecision::active(SpecAccelPolicy::MtpAutoregressive, "MTP"),
+        ..p
+    };
+    let rows = qwen4.max_rows_after_saved_state(Some(&native_mtp));
+    assert_eq!(rows, usize::MAX);
 }
 
 #[test]

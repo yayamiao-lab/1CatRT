@@ -6,6 +6,7 @@
 
 #include "onecat/ops_attention.h"
 
+#include "comm/nvlink_comm_common.cuh"
 #include "kernels/attention/paged_attn_core.cuh"
 #include "kernels/attention/tq4_nc_common.cuh"
 #include "kernels/common/sm75_mma.cuh"
@@ -19,7 +20,7 @@
 namespace onecat::sm75::attn_detail {
 OnecatStatus launch_flash_prefill_fa2_sm75(const OnecatPagedAttnDesc* desc,
                                            const void* gate,
-                                           cudaStream_t cu_stream);
+                                           cudaStream_t cu_stream, int32_t sms);
 OnecatStatus launch_gqa_paged_decode_sm75(const OnecatPagedAttnDesc* desc,
                                           const void* gate,
                                           cudaStream_t cu_stream);
@@ -87,7 +88,7 @@ static __device__ __forceinline__ int32_t sm75_active_splits(int32_t kv_len,
 // 1. Fallback Split-K Decode Kernel (Template on HEAD_DIM = 64/128/256)
 // ============================================================================
 
-template <int HEAD_DIM>
+template <int HEAD_DIM, bool kRowWindow>
 __global__ __launch_bounds__(128, 2) void paged_attn_decode_sm75_kernel(
     const half* __restrict__ q, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const float* __restrict__ k_scales,
@@ -116,10 +117,14 @@ __global__ __launch_bounds__(128, 2) void paged_attn_decode_sm75_kernel(
   const int32_t q_len = q_end - q_start;
   const int32_t q_off = tok - q_start;
   const int32_t seq_len = seq_lens[seq_idx];
-  const int32_t kv_end = is_causal ? (seq_len - q_len + q_off + 1) : seq_len;
-  const int32_t kv_start =
+  int32_t kv_end = is_causal ? (seq_len - q_len + q_off + 1) : seq_len;
+  int32_t kv_start =
       (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window)
                                                       : 0;
+  if constexpr (kRowWindow) {
+    visible_kv_range(seq_len - q_len + q_off, seq_len, sliding_window, is_causal,
+                     kv_start, kv_end);
+  }
   const int32_t kv_span = max(0, kv_end - kv_start);
   const int32_t live_splits = sm75_active_splits(kv_span, max_splits);
 
@@ -489,7 +494,8 @@ void flash_prefill_b16_sm75_kernel(
         const int32_t k_pos = kv0 + c;
         const bool valid =
             (c < kv_cnt) && (!is_causal || k_pos <= q_abs) &&
-            (sliding_window <= 0 || k_pos > q_abs - sliding_window);
+            (sliding_window <= 0 || (k_pos > q_abs - sliding_window &&
+                                     (is_causal || k_pos < q_abs + sliding_window)));
         const float sc = valid ? s_s[r * kBc + c] : kNegInf;
         s_s[r * kBc + c] = sc;
         row_max = fmaxf(row_max, sc);
@@ -568,6 +574,7 @@ void flash_prefill_b16_sm75_kernel(
   }
 }
 
+template <bool kRowWindow>
 __global__ __launch_bounds__(128, 4) void paged_attn_generic_sm75_kernel(
     const half* __restrict__ q, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const float* __restrict__ k_scales,
@@ -588,10 +595,14 @@ __global__ __launch_bounds__(128, 4) void paged_attn_generic_sm75_kernel(
   const int32_t q_len = q_end - q_start;
   const int32_t q_off = tok - q_start;
   const int32_t seq_len = seq_lens[seq_idx];
-  const int32_t kv_end = is_causal ? (seq_len - q_len + q_off + 1) : seq_len;
-  const int32_t kv_start =
+  int32_t kv_end = is_causal ? (seq_len - q_len + q_off + 1) : seq_len;
+  int32_t kv_start =
       (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window)
                                                       : 0;
+  if constexpr (kRowWindow) {
+    visible_kv_range(seq_len - q_len + q_off, seq_len, sliding_window, is_causal,
+                     kv_start, kv_end);
+  }
 
   const int32_t kvh = qh / (num_q_heads / num_kv_heads);
   const int32_t* bt =
@@ -704,18 +715,8 @@ __global__ __launch_bounds__(128, 4) void dcp_paged_lse_sm75_kernel(
   const int32_t dcp_mask = dcp_size - 1;
   const int32_t dcp_shift = (__ffs(dcp_size) - 1);
 
-  auto process_vpos = [&](int32_t pos, float& m_i, float& l_i) {
-    if ((pos & dcp_mask) != dcp_rank) return;
-    const int32_t vblk = bt[pos / block_size];
-    if (vblk < 0) return;
-    const int32_t pblk =
-        (virtual_dummy_block > 0 && vblk == virtual_dummy_block)
-            ? phys_dummy_block
-            : vblk;
-    const int32_t boff = (pos % block_size) >> dcp_shift;
-    const int32_t phys_bs = max(1, block_size >> dcp_shift);
-    const size_t th_idx =
-        (static_cast<size_t>(pblk) * phys_bs + boff) * num_kv_heads + kvh;
+  auto process_key = [&](size_t slot, float& m_i, float& l_i) {
+    const size_t th_idx = slot * num_kv_heads + kvh;
     float partial = 0.0f;
     for (int d = tid; d < head_dim; d += 128) {
       partial = fmaf(__half2float(__ldg(q_ptr + d)),
@@ -740,22 +741,35 @@ __global__ __launch_bounds__(128, 4) void dcp_paged_lse_sm75_kernel(
     __syncthreads();
   };
 
+  // A rank owns whole blocks (virtual block & (dcp_size - 1) == dcp_rank) and
+  // stores each as a full block at local index virtual block >> log2(dcp_size).
+  auto process_page = [&](int32_t lpage, float& m_i, float& l_i) {
+    const int32_t p_beg = lpage * block_size;
+    if (p_beg >= kv_end) return;
+    const int32_t vblk = bt[lpage];
+    if (vblk < 0) return;
+    int32_t pblk = vblk >> dcp_shift;
+    if (virtual_dummy_block > 0 && vblk == virtual_dummy_block) {
+      pblk = phys_dummy_block;
+    } else if ((vblk & dcp_mask) != dcp_rank) {
+      return;
+    }
+    const int32_t keys = min(block_size, kv_end - p_beg);
+    for (int32_t off = 0; off < keys; ++off) {
+      process_key(static_cast<size_t>(pblk) * block_size + off, m_i, l_i);
+    }
+  };
+
   float m_i = kNegInf;
   float l_i = 0.0f;
   if (topk_pages != nullptr && topk_num_pages > 0) {
     const int32_t* tp = topk_pages + static_cast<size_t>(tok) * topk_num_pages;
     for (int p = 0; p < topk_num_pages; ++p) {
-      const int32_t lpage = tp[p];
-      if (lpage < 0) continue;
-      const int32_t p_beg = lpage * block_size;
-      const int32_t p_end = min(kv_end, p_beg + block_size);
-      for (int32_t pos = p_beg; pos < p_end; ++pos) {
-        process_vpos(pos, m_i, l_i);
-      }
+      if (tp[p] >= 0) process_page(tp[p], m_i, l_i);
     }
   } else {
-    for (int32_t pos = dcp_rank; pos < kv_end; pos += dcp_size) {
-      process_vpos(pos, m_i, l_i);
+    for (int32_t page = 0; page * block_size < kv_end; ++page) {
+      process_page(page, m_i, l_i);
     }
   }
 
@@ -805,9 +819,16 @@ OnecatStatus dispatch_paged_attn_sm75(OnecatSession sess,
   const bool is_fast_d = is_std_d || (desc->head_dim == 512);
 
   if (desc->max_q_len > 16 && is_fast_d) {
+    // A stream bound to an SM partition has that share of the card only. The exec SM cap of a
+    // session is left out: it tells the decode kernels where their captured graphs will replay
+    // and confines nothing on this stream. Captured graphs hold at most 8 query rows, so this
+    // query never runs under capture.
+    int32_t sms = 0;
+    const OnecatStatus sms_st = onecat::comm::query_stream_sm_count(dev, cu_stream, &sms);
+    if (sms_st != ONECAT_OK) return sms_st;
     OnecatStatus fa2_st =
         onecat::sm75::attn_detail::launch_flash_prefill_fa2_sm75(desc, gate,
-                                                                 cu_stream);
+                                                                 cu_stream, sms);
     if (fa2_st != ONECAT_ERR_UNSUPPORTED) return fa2_st;
     if (is_std_d) {
       const dim3 grid(static_cast<unsigned>(ceil_div(desc->max_q_len, 16)),
@@ -887,7 +908,10 @@ OnecatStatus dispatch_paged_attn_sm75(OnecatSession sess,
                       static_cast<unsigned>(desc->num_q_heads),
                       static_cast<unsigned>(max_sp));
       if (desc->head_dim == 64) {
-        paged_attn_decode_sm75_kernel<64><<<grid, 128, 0, cu_stream>>>(
+        auto* const kernel = needs_row_window(desc->is_causal, desc->sliding_window)
+                                 ? paged_attn_decode_sm75_kernel<64, true>
+                                 : paged_attn_decode_sm75_kernel<64, false>;
+        kernel<<<grid, 128, 0, cu_stream>>>(
             static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
             static_cast<const float*>(desc->k_scales),
             static_cast<const float*>(desc->v_scales), desc->block_table,
@@ -898,7 +922,10 @@ OnecatStatus dispatch_paged_attn_sm75(OnecatSession sess,
             desc->block_size, desc->sliding_window, desc->softmax_scale,
             desc->kv_codec, desc->is_causal, max_sp);
       } else if (desc->head_dim == 128) {
-        paged_attn_decode_sm75_kernel<128><<<grid, 128, 0, cu_stream>>>(
+        auto* const kernel = needs_row_window(desc->is_causal, desc->sliding_window)
+                                 ? paged_attn_decode_sm75_kernel<128, true>
+                                 : paged_attn_decode_sm75_kernel<128, false>;
+        kernel<<<grid, 128, 0, cu_stream>>>(
             static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
             static_cast<const float*>(desc->k_scales),
             static_cast<const float*>(desc->v_scales), desc->block_table,
@@ -909,7 +936,10 @@ OnecatStatus dispatch_paged_attn_sm75(OnecatSession sess,
             desc->block_size, desc->sliding_window, desc->softmax_scale,
             desc->kv_codec, desc->is_causal, max_sp);
       } else {
-        paged_attn_decode_sm75_kernel<256><<<grid, 128, 0, cu_stream>>>(
+        auto* const kernel = needs_row_window(desc->is_causal, desc->sliding_window)
+                                 ? paged_attn_decode_sm75_kernel<256, true>
+                                 : paged_attn_decode_sm75_kernel<256, false>;
+        kernel<<<grid, 128, 0, cu_stream>>>(
             static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
             static_cast<const float*>(desc->k_scales),
             static_cast<const float*>(desc->v_scales), desc->block_table,
@@ -936,7 +966,10 @@ OnecatStatus dispatch_paged_attn_sm75(OnecatSession sess,
   const dim3 grid(static_cast<unsigned>(desc->num_tokens),
                   static_cast<unsigned>(desc->num_q_heads));
   const size_t smem_bytes = static_cast<size_t>(desc->head_dim) * sizeof(float);
-  paged_attn_generic_sm75_kernel<<<grid, 128, smem_bytes, cu_stream>>>(
+  auto* const kernel = needs_row_window(desc->is_causal, desc->sliding_window)
+                           ? paged_attn_generic_sm75_kernel<true>
+                           : paged_attn_generic_sm75_kernel<false>;
+  kernel<<<grid, 128, smem_bytes, cu_stream>>>(
       static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
       static_cast<const float*>(desc->k_scales),
       static_cast<const float*>(desc->v_scales), desc->block_table,

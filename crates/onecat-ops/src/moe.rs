@@ -102,6 +102,28 @@ pub fn moe_skinny_nvfp4_w2(desc: &OnecatMoeSkinnyNvfp4W2Desc, stream: OnecatStre
     Ok(())
 }
 
+/// Workspace bytes with which [`moe_nvfp4_grouped_forward`] runs `num_tokens` tokens as with any
+/// larger workspace (same kernels, no smaller chunks or strips). It does not shrink as
+/// `num_tokens` grows. 0 for an argument that is not positive.
+#[inline]
+pub fn moe_nvfp4_grouped_workspace_bytes(
+    num_tokens: i32,
+    num_experts: i32,
+    top_k: i32,
+    hidden_size: i32,
+    intermediate_size: i32,
+) -> usize {
+    unsafe {
+        ffi::onecat_moe_nvfp4_grouped_workspace_bytes(
+            num_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+        )
+    }
+}
+
 #[inline]
 pub fn moe_nvfp4_grouped_forward(
     sess: &Session,
@@ -315,6 +337,19 @@ pub fn moe_mxfp4_qpn_forward_overlap_fp32(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_moe_mxfp4_qpn_forward_overlap_fp32(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_mxfp4_qpn_forward_overlap_ar_fp32(
+    sess: &Session,
+    comm: &crate::Comm,
+    desc: &OnecatMoeMxfp4ForwardDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(sess.raw(), comm.raw(), desc, stream)
+    })?;
     Ok(())
 }
 

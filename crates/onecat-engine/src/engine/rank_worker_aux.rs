@@ -6,19 +6,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail, ensure};
 use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
-use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
+use onecat_models::blocks::{TIERED_OVERFLOW_GRAPH_BIT, step_io};
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput, spec_graph_key,
+    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
+    StepInput, spec_graph_key,
 };
-use onecat_ops::{OnecatStream, device_query};
+use onecat_ops::{OnecatStream, device_free_vram};
 use onecat_plan::SpecAccelPolicy;
 use tracing::warn;
 
+use super::super::host_state_slab::require_state_slab;
 use super::super::rank_worker_init::{
     ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
 };
+use super::super::sampler::SpecVerdict;
 use super::super::submit::build_ngram_seed_step;
-use super::super::types::StepDispatch;
+use super::super::types::{MtpRoundDispatch, StepDispatch};
 
 /// Runs a potentially driver-synchronizing operation (e.g. `cudaMalloc`, `cudaFree`,
 /// `cudaMallocHost`, `cudaFreeHost`) in TP lockstep so no rank takes `libcuda`'s process-global
@@ -92,7 +95,7 @@ fn all_ranks_can_record(
         &ctx.lockstep_failed_gen,
         lockstep_gen,
         || {
-            let free = device_query(ctx.sess.device_id())?.free_vram_bytes;
+            let free = device_free_vram(ctx.sess.device_id())?;
             ensure!(
                 free >= min_free,
                 "only {} MiB of GPU memory are free (need {} MiB including vision reserve)",
@@ -308,23 +311,54 @@ pub(super) fn execute_state_l2_demotes_lockstep(
     demote_ops: &[StateL2DemoteOp],
     stream: OnecatStream,
 ) -> Result<()> {
-    if demote_ops.is_empty() {
+    if let Some(ref mut slab) = st.state_slab {
+        slab.join_ahead(stream)?;
+    }
+    run_state_l2_demotes(ctx, st, demote_ops, false, stream)
+}
+
+/// Starts the demotions that this step need not wait for, once its promotions are on their way.
+pub(super) fn start_state_l2_demotes_ahead_lockstep(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    demote_ops: &[StateL2DemoteOp],
+    stream: OnecatStream,
+) -> Result<()> {
+    run_state_l2_demotes(ctx, st, demote_ops, true, stream)
+}
+
+fn run_state_l2_demotes(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    demote_ops: &[StateL2DemoteOp],
+    ahead: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    let of_kind = |op: &&StateL2DemoteOp| op.ahead == ahead;
+    let ops: Vec<_> = demote_ops.iter().filter(of_kind).copied().collect();
+    if ops.is_empty() {
         return Ok(());
     }
-    let Some(ref mut slab) = st.state_slab else {
-        return Ok(());
-    };
+    let slab = require_state_slab(st.state_slab.as_mut())?;
     let runner = st.runner.as_ref();
-    if slab.needs_materialization(demote_ops) {
+    let materialize = slab.needs_materialization(&ops);
+    let mut run = || {
+        if ahead {
+            slab.start_demotes_ahead(runner, &ops, stream)
+        } else {
+            slab.execute_demotes(runner, &ops, stream)
+        }
+    };
+    if materialize {
         run_lockstep_cuda_alloc(
             ctx.world_size,
             &ctx.graph_barrier,
             &ctx.lockstep_failed_gen,
             &mut st.lockstep_gen,
-            || slab.execute_demotes(runner, demote_ops, stream),
+            run,
         )
     } else {
-        slab.execute_demotes(runner, demote_ops, stream)
+        run()
     }
 }
 
@@ -337,9 +371,7 @@ pub(super) fn execute_state_l2_promotes_lockstep(
     if promote_ops.is_empty() {
         return Ok(());
     }
-    let Some(ref mut slab) = st.state_slab else {
-        return Ok(());
-    };
+    let slab = require_state_slab(st.state_slab.as_mut())?;
     let runner = st.runner.as_ref();
     slab.execute_promotes(runner, promote_ops, stream)
 }
@@ -417,6 +449,17 @@ pub(super) fn prepare_step_lockstep(
     )
 }
 
+/// An embedding pass uses state slots and the staging buffer of the copies to the host.
+pub(super) fn settle_before_embed(st: &mut ActiveRankState, stream: OnecatStream) -> Result<()> {
+    if st.overlap.in_flight_slot.is_some() {
+        st.overlap.drain_streams(stream)?;
+    }
+    if let Some(ref mut slab) = st.state_slab {
+        slab.finish_ahead()?;
+    }
+    Ok(())
+}
+
 pub(super) fn drain_before_lane(
     primary: OnecatStream,
     restricted: Option<&onecat_ops::SmPartition>,
@@ -428,6 +471,10 @@ pub(super) fn drain_before_lane(
         partition.sync()?;
     }
     if let Some(state) = active {
+        // The lane may write a slot that the last step only began to copy to the host.
+        if let Some(ref mut slab) = state.state_slab {
+            slab.finish_ahead()?;
+        }
         state.runner.release_gdn_slots(slots);
     }
     Ok(super::WorkerResult::Synced)
@@ -471,11 +518,90 @@ pub(super) fn run_mtp_prefill_sync(
         .draft_prefix_sync(&step.input, &saves, false, stream)
 }
 
+/// The draft layer's pass over a sampled round if every rank has the verdict, launched while the
+/// coordinator still commits the round.
+pub(super) fn sync_in_round(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    dispatch: &MtpRoundDispatch,
+    ((counts, tokens, _), on_every_rank): &SpecVerdict,
+    stream: OnecatStream,
+) -> Result<()> {
+    if !on_every_rank {
+        return Ok(());
+    }
+    let sync = in_round_sync(&dispatch.round, dispatch.bucket, counts, tokens);
+    let comm = ctx.comm.as_ref();
+    st.runner
+        .launch_mtp_sync_in_round(&ctx.sess, comm, &st.graph_cache, &sync, stream)
+}
+
+/// What `Scheduler::commit_mtp_round_*` hands back after this verdict, for a round whose sequences all
+/// go on. A sequence that ends here has its slot written once more, as after a greedy round.
+fn in_round_sync(
+    round: &MtpRoundInput,
+    bucket_size: Option<usize>,
+    counts: &[i32],
+    tokens: &[i32],
+) -> MtpSyncInput {
+    let k1 = round.mtp_steps as usize + 1;
+    let accept_indices: Vec<i32> = counts
+        .iter()
+        .map(|&c| (c - 1).clamp(0, round.mtp_steps))
+        .collect();
+    let mut sync_tokens = tokens.to_vec();
+    for (row, &j) in sync_tokens.chunks_exact_mut(k1).zip(&accept_indices) {
+        row[j as usize + 1..].fill(0);
+    }
+    MtpSyncInput {
+        num_seqs: round.num_seqs,
+        mtp_steps: round.mtp_steps,
+        sync_tokens,
+        accept_indices,
+        mtp_seq_slots: round.mtp_seq_slots.clone(),
+        bucket_size,
+    }
+}
+
+pub(super) fn drain_worker_streams(
+    stream: OnecatStream,
+    restricted: Option<&onecat_ops::SmPartition>,
+    active: Option<&mut ActiveRankState>,
+) {
+    step_io::clear_active_decode_ring();
+    if let Some(st) = active {
+        let _ = st.overlap.drain_streams(stream);
+        if let Some(ref mut slab) = st.state_slab {
+            let _ = slab.finish_ahead();
+            let _ = slab.sync_stream();
+        }
+        if let Some(ref hc) = st.hicache_host {
+            let _ = hc.sync_stream();
+        }
+    } else {
+        let _ = onecat_ops::stream_sync(stream);
+    }
+    if let Some(p) = restricted {
+        let _ = p.sync();
+    }
+}
+
+pub(super) fn execute_warm_vision_cache(
+    ctx: &RankCtx,
+    active: Option<&mut ActiveRankState>,
+    inputs: &[onecat_models::VisionStepInput],
+    stream: OnecatStream,
+) -> Result<super::WorkerResult> {
+    if let Some(st) = active {
+        st.runner.warm_vision_cache(&ctx.sess, inputs, stream)?;
+    }
+    Ok(super::WorkerResult::Synced)
+}
 #[cfg(test)]
 mod tests {
     use super::{
-        FREE_BESIDE_GRAPHS_BYTES, recorded_streams, required_free_for_lazy_graph_capture,
-        run_lockstep_cuda_alloc,
+        FREE_BESIDE_GRAPHS_BYTES, in_round_sync, recorded_streams,
+        required_free_for_lazy_graph_capture, run_lockstep_cuda_alloc,
     };
     use anyhow::bail;
     use std::collections::HashSet;
@@ -512,6 +638,36 @@ mod tests {
         assert_eq!(recorded_streams(&recorded, 5, 1), 6);
         // No larger one: the round runs its passes directly, as it would without graphs.
         assert_eq!(recorded_streams(&recorded, 17, 3), 17);
+    }
+
+    #[test]
+    fn the_in_round_sync_takes_each_sequence_up_to_its_last_accepted_token() {
+        let round = onecat_models::MtpRoundInput {
+            num_seqs: 3,
+            mtp_steps: 2,
+            last_accepted_tokens: vec![1, 2, 3],
+            base_kv_lens: vec![10, 20, 30],
+            verify_slot_mapping: vec![0; 9],
+            block_table: Vec::new(),
+            max_blocks_per_seq: 0,
+            max_kv_len: 40,
+            state_slots: vec![0, 1, 2],
+            out_state_slots: vec![0; 9],
+            mtp_seq_slots: vec![5, 6, 7],
+            materialize_logits: true,
+            rope_pos_deltas: Vec::new(),
+            draft_sampling: Vec::new(),
+        };
+        // Stopped at the first draft, at the second, and not at all.
+        let tokens = [11, 99, 99, 21, 22, 99, 31, 32, 33];
+        let sync = in_round_sync(&round, Some(4), &[1, 2, 3], &tokens);
+        assert_eq!(sync.sync_tokens, [11, 0, 0, 21, 22, 0, 31, 32, 33]);
+        assert_eq!(sync.accept_indices, [0, 1, 2]);
+        assert_eq!(sync.mtp_seq_slots, [5, 6, 7]);
+        assert_eq!(
+            (sync.num_seqs, sync.mtp_steps, sync.bucket_size),
+            (3, 2, Some(4))
+        );
     }
 
     #[test]

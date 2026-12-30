@@ -134,6 +134,12 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
 
 OnecatStatus onecat_comm_barrier(OnecatComm comm, OnecatStream stream);
 
+// Forgets where the peers keep their buffers. Some collectives ask for that once
+// for each buffer of their own rank and never again. Every rank calls this when
+// the buffers it used with `comm` are gone, before the first collective with new
+// ones. Waits for nothing.
+OnecatStatus onecat_comm_forget_buffers(OnecatComm comm);
+
 // Aborts the collectives of the comm's group after a rank failed: every rank
 // that waits for data of a peer inside a kernel of the group (graph or not)
 // traps well within a second, so its next stream synchronisation reports
@@ -212,6 +218,23 @@ OnecatStatus onecat_comm_1stage_push_sandwich_norm_fp16(
 // `k16_output` and `recv_only` are not supported.
 OnecatStatus onecat_comm_prefill_sandwich_norm_fp16(
     OnecatComm comm, const OnecatCommSandwichNormDesc* desc, OnecatStream stream);
+
+// The same step in the way of onecat_comm_all_reduce_begin: the copy engines
+// carry the rows while the stream goes on with other work. `begin` sends the
+// partial sums to the ranks that finish the rows, `finish` sums and norms a
+// rank's own rows on `stream` and sends them to all, and
+// onecat_comm_all_reduce_end waits for the others' (and does what `finish` does
+// if it was not called). At most 2 of both kinds in flight. Full-mesh NVLink or
+// direct PCIe P2P, 2 or 4 ranks, not in a graph. Each rank finishes
+// ceil(num_tokens / ranks) rows, at most 32 MiB / (ranks - 1) of them, and only
+// those rows of its `residual_inout` are updated. `residual_out` (optional, on
+// all ranks or none) takes the finished residual of all rows, laid out like
+// `residual_inout`.
+OnecatStatus onecat_comm_sandwich_norm_begin(
+    OnecatComm comm, const OnecatCommSandwichNormDesc* desc, void* residual_out,
+    OnecatStream stream, uint64_t* out_token);
+OnecatStatus onecat_comm_sandwich_norm_finish(OnecatComm comm, uint64_t token,
+                                              OnecatStream stream);
 
 // 1-stage zero-barrier sentinel-push AllReduce + multi-stream wide residual
 // write + optional dual-read RMSNorm (FP16).
@@ -349,6 +372,16 @@ typedef struct OnecatCommPushRmsNormF32Desc {
 OnecatStatus onecat_comm_1stage_push_rms_norm_f32_in(
     OnecatComm comm, const OnecatCommPushRmsNormF32Desc* desc,
     OnecatStream stream);
+
+// Fused MoE route-sum (FP16 down_slots + optional FP16 shared -> FP32) +
+// TP4 NVLink Pipelined RS-AG FP32 AllReduce (bit-exact FP32 across arbitrary M,
+// automatically chunked to fit stage_in/stage_out).
+// Returns ONECAT_ERR_UNSUPPORTED if comm is not TP4 full-mesh NVLink P2P
+// (caller falls back cleanly to route_sum + all_reduce).
+OnecatStatus onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+    OnecatComm comm, const void* down_slots_fp16, const int32_t* inv_perm,
+    const void* shared_out_fp16, float* out_fp32, int32_t num_tokens,
+    int32_t hidden_size, int32_t top_k, OnecatStream stream);
 
 #ifdef __cplusplus
 }

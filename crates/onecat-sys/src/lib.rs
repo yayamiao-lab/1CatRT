@@ -27,22 +27,24 @@ pub use ffi::{
     OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDpBatchDesc,
     OnecatDpSeqDesc, OnecatDpSeqOutput, OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc,
     OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc,
-    OnecatGemmFp8Desc, OnecatGemmFp8Qpn8StridedDpDesc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
-    OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc, OnecatGemmFp16StridedBatchedDesc,
-    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
-    OnecatGgmlType, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc, OnecatHcCombineDesc,
-    OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc,
-    OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc, OnecatKvClipNormWriteDesc, OnecatKvCodec,
+    OnecatGemmFp8Desc, OnecatGemmFp8Qpn8StridedDpDesc, OnecatGemmFp16Desc,
+    OnecatGemmFp16HeadBatchedDesc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp16MultiDesc, OnecatGemmFp16RowsDesc, OnecatGemmFp16StackDesc,
+    OnecatGemmFp16StridedBatchedDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc,
+    OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType, OnecatHadamard128Desc,
+    OnecatHc1HopDesc, OnecatHcCollapseExpandDesc, OnecatHcCombineDesc, OnecatHcMixesDesc,
+    OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc,
+    OnecatHcTransitionDesc, OnecatKdaRecurrentDesc, OnecatKvClipNormWriteDesc, OnecatKvCodec,
     OnecatKvTransferKind, OnecatKvTransferOp, OnecatLayerNormDesc, OnecatLmHeadQpnDesc,
     OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc,
     OnecatMacroBlockKind, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
     OnecatMlaDcpLatent576AttnDesc, OnecatMlaDcpTopkCoalDesc, OnecatMlaIdxHadamardPrepDesc,
     OnecatMlaIdxWkWprojDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
-    OnecatMlaIndexerDesc, OnecatMlaLatent576PrepDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
-    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc,
-    OnecatMoeFp8Qpn8GuRepackDesc, OnecatMoeFp8Qpn8GuSharedDesc, OnecatMoeFusedDesc,
-    OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4LatentDesc,
+    OnecatMlaIndexerDesc, OnecatMlaLatent576PrepDesc, OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc,
+    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
+    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation, OnecatMoeDenseDesc,
+    OnecatMoeDenseSoftcapDesc, OnecatMoeFp8Qpn8GuRepackDesc, OnecatMoeFp8Qpn8GuSharedDesc,
+    OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4LatentDesc,
     OnecatMoeMxfp4PrepackDesc, OnecatMoeMxfp4QpnGuForwardDesc, OnecatMoeMxfp4QpnGuRepackDesc,
     OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
     OnecatMoeRouterCoopPlanDesc, OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc,
@@ -53,22 +55,22 @@ pub use ffi::{
     OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
     OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatP2pArConvRmsNormDesc,
     OnecatPad3dIm2colDesc, OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc,
-    OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc,
-    OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
-    OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaShardSelectDesc,
-    OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc,
-    OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc,
-    OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc,
-    OnecatSmPartitionInfo, OnecatSpecConvPrepareDesc, OnecatSpecCtxKvWriteDesc,
-    OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc,
-    OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc,
-    OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc,
-    OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc,
-    OnecatStatus, OnecatStream, OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc,
-    OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
-    OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
-    OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
-    OnecatVramPoolStats, OnecatWideResDesc,
+    OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc, OnecatPooledKeyDesc,
+    OnecatPooledKeyExpandDesc, OnecatQkNormMropeKvDesc, OnecatQkNormRopeKvDesc,
+    OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc,
+    OnecatQsaScorerDesc, OnecatQsaShardSelectDesc, OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc,
+    OnecatQuantLayout, OnecatQuantizeNvfp4Desc, OnecatRelPagedAttnDesc, OnecatRmsNormDesc,
+    OnecatRopeTailDesc, OnecatSampleDesc, OnecatSconvDynamicDesc, OnecatSconvResidualDesc,
+    OnecatSconvStepDesc, OnecatSliceCopyDesc, OnecatSmPartitionInfo, OnecatSpecConvPrepareDesc,
+    OnecatSpecCtxKvWriteDesc, OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc,
+    OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc,
+    OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc,
+    OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc,
+    OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus, OnecatStream,
+    OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc,
+    OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc,
+    OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc,
+    OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, OnecatVramPoolStats, OnecatWideResDesc,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -146,7 +148,10 @@ pub struct DeviceInfo {
     pub sm_clock_mhz: i32,
     pub mem_clock_mhz: i32,
     pub total_vram_bytes: u64,
-    pub free_vram_bytes: u64,
+    /// Free VRAM right now; `None` until `measure_free` ran. Measuring creates a CUDA context on
+    /// the card in this process, so `probe_all_devices` leaves it unset and only the cards a
+    /// process runs on are measured.
+    pub free_vram_bytes: Option<u64>,
     pub nvlink_peers_mask: u32,
     pub ecc_uncorrected: u64,
     pub name: String,
@@ -165,7 +170,7 @@ impl From<OnecatDeviceInfo> for DeviceInfo {
             sm_clock_mhz: raw.sm_clock_mhz,
             mem_clock_mhz: raw.mem_clock_mhz,
             total_vram_bytes: raw.total_vram_bytes,
-            free_vram_bytes: raw.free_vram_bytes,
+            free_vram_bytes: None,
             nvlink_peers_mask: raw.nvlink_peers_mask,
             ecc_uncorrected: raw.ecc_uncorrected,
             name,
@@ -179,6 +184,24 @@ pub fn device_count() -> Result<i32> {
     Ok(count)
 }
 
+impl DeviceInfo {
+    /// Reads the free VRAM of this card; creates its CUDA context in the calling process.
+    pub fn measure_free(&mut self) -> Result<u64> {
+        let free = device_free_vram(self.device_id)?;
+        self.free_vram_bytes = Some(free);
+        Ok(free)
+    }
+}
+
+/// Free VRAM of card `device_id` right now. Creates the card's CUDA context in the calling
+/// process: ask only for cards this process runs on.
+pub fn device_free_vram(device_id: i32) -> Result<u64> {
+    let mut free = 0u64;
+    check(unsafe { ffi::onecat_device_free_vram(device_id, &mut free) })?;
+    Ok(free)
+}
+
+/// Static properties of a card; never creates a CUDA context (see `DeviceInfo::free_vram_bytes`).
 pub fn device_query(device_id: i32) -> Result<DeviceInfo> {
     let mut raw = OnecatDeviceInfo::default();
     check(unsafe { ffi::onecat_device_query(device_id, &mut raw) })?;
@@ -303,6 +326,28 @@ impl Session {
         }
         Ok(buf)
     }
+
+    /// Memory in physical pieces that begin at `cuts` (ascending multiples of 2 MiB), each of
+    /// which can be released or shared on its own (`DeviceBuffer::release_pages`,
+    /// `share_pages`); `None` when the driver has no virtual memory API.
+    pub fn alloc_paged(&self, nbytes: usize, cuts: &[usize]) -> Result<Option<DeviceBuffer>> {
+        let mut ptr: *mut c_void = ptr::null_mut();
+        let count = cuts.len() as i32;
+        match check(unsafe {
+            ffi::onecat_vram_alloc_paged(self.raw(), nbytes, cuts.as_ptr(), count, &mut ptr)
+        }) {
+            Ok(()) => Ok(Some(DeviceBuffer {
+                sess_raw: self.raw(),
+                ptr,
+                nbytes,
+            })),
+            Err(OnecatError::Abi {
+                status: OnecatStatus::ONECAT_ERR_UNSUPPORTED,
+                ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl Drop for Session {
@@ -401,6 +446,41 @@ impl DeviceBuffer {
     #[inline]
     pub fn as_mut_ptr(&self) -> *mut c_void {
         self.ptr
+    }
+
+    /// Frees the pieces of paged memory wholly inside `[offset, offset + len)`, which nothing may
+    /// touch again. Returns the bytes freed, 0 for memory from `alloc`.
+    pub fn release_pages(&self, offset: usize, len: usize) -> Result<usize> {
+        assert!(offset + len <= self.nbytes.next_multiple_of(2 << 20));
+        let mut freed = 0;
+        let at = self.ptr.wrapping_byte_add(offset);
+        check(unsafe { ffi::onecat_vram_release_pages(at, len, &mut freed) })?;
+        Ok(freed)
+    }
+
+    /// Replaces all but every `bases.len()`-th piece of `[offset, offset + len)` by the other
+    /// ranks' (`bases`: every rank's buffer address, this one at `rank`), which must hold the
+    /// same bytes. Read-only from then on. Returns the bytes freed.
+    pub fn share_pages(
+        &self,
+        bases: &[u64],
+        rank: usize,
+        offset: usize,
+        len: usize,
+    ) -> Result<usize> {
+        assert!(offset + len <= self.nbytes && bases[rank] == self.ptr as u64);
+        let mut freed = 0;
+        check(unsafe {
+            ffi::onecat_vram_share_pages(
+                bases.as_ptr().cast(),
+                bases.len() as i32,
+                rank as i32,
+                offset,
+                len,
+                &mut freed,
+            )
+        })?;
+        Ok(freed)
     }
 
     #[inline]
@@ -1290,6 +1370,9 @@ pub unsafe fn concat_2way_fp16(
 
 #[cfg(test)]
 mod abi_layout_tests;
+
+#[cfg(test)]
+mod device_probe_tests;
 
 #[cfg(test)]
 mod comm_wide_res_layout_tests {

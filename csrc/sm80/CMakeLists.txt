@@ -42,6 +42,7 @@ set(ONECAT_RUNTIME_SRCS
   "${ONECAT_CORE_DIR}/runtime/device_session.cpp"
   "${ONECAT_CORE_DIR}/runtime/sm_partition.cpp"
   "${ONECAT_CORE_DIR}/runtime/vram_pool.cpp"
+  "${ONECAT_CORE_DIR}/runtime/paged_vram.cpp"
   "${ONECAT_CORE_DIR}/runtime/pinned_ring.cpp"
   "${ONECAT_CORE_DIR}/runtime/graph_cache.cpp"
   "${ONECAT_CORE_DIR}/runtime/abort_coordinator.cpp"
@@ -59,8 +60,10 @@ file(GLOB ONECAT_COMM_SRCS CONFIGURE_DEPENDS
 file(GLOB_RECURSE ONECAT_CORE_KERNEL_SRCS CONFIGURE_DEPENDS
   "${ONECAT_CORE_DIR}/kernels/*.cu"
 )
-# SM80 provides its own native vectorized + Grouped TC softcap MoE backend.
+# SM80 provides its own native vectorized + Grouped TC softcap MoE and
+# native BF16 TensorCore / vectorized dense MoE backends.
 list(FILTER ONECAT_CORE_KERNEL_SRCS EXCLUDE REGEX "moe_softcap_swiglu\\.cu$")
+list(FILTER ONECAT_CORE_KERNEL_SRCS EXCLUDE REGEX "bf16_linear\\.cu$")
 file(GLOB_RECURSE ONECAT_SM80_KERNEL_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cu"
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cpp"
@@ -91,6 +94,7 @@ target_include_directories(1cat_sm80
 )
 
 # Strict numerical accuracy: NEVER enable --use_fast_math globally.
+target_compile_definitions(1cat_sm80 PRIVATE ONECAT_SM80_BACKEND=1)
 target_compile_options(1cat_sm80 PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -fPIC -Wall -Wextra -Wno-unused-parameter>
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
@@ -135,7 +139,11 @@ function(onecat_sm80_add_test target_name src_path)
 endfunction()
 
 onecat_sm80_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
+onecat_sm80_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
 onecat_sm80_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
+onecat_sm80_add_test(test_hc_down_silu "${ONECAT_CORE_DIR}/tests/test_hc_down_silu.cu")
+onecat_sm80_add_test(test_qsa_union_plan "${ONECAT_CORE_DIR}/tests/test_qsa_union_plan.cu")
+target_compile_definitions(test_qsa_union_plan PRIVATE ONECAT_QSA_PLAN_G8)
 
 file(GLOB ONECAT_SM80_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"

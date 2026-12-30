@@ -224,6 +224,40 @@ pub fn all_reduce_begin(
     Ok(AsyncAllReduceToken(token))
 }
 
+/// The exchange of `desc`'s rows with the norms behind it: their partial sums go to the ranks that
+/// finish them. [`sandwich_norm_finish`] is next, then [`all_reduce_end`]. `residual_out`, if it is not
+/// null, takes the residual of all rows.
+#[inline]
+pub fn sandwich_norm_begin(
+    comm: &Comm,
+    desc: &OnecatCommSandwichNormDesc,
+    residual_out: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<AsyncAllReduceToken> {
+    let mut token = 0u64;
+    check(unsafe {
+        ffi::onecat_comm_sandwich_norm_begin(
+            comm.raw(),
+            desc,
+            residual_out.as_mut_ptr(),
+            stream,
+            &mut token,
+        )
+    })?;
+    Ok(AsyncAllReduceToken(token))
+}
+
+/// Sums and norms this rank's own rows on `stream` and sends them to all.
+#[inline]
+pub fn sandwich_norm_finish(
+    comm: &Comm,
+    token: AsyncAllReduceToken,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_sandwich_norm_finish(comm.raw(), token.0, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn all_reduce_end(comm: &Comm, token: AsyncAllReduceToken, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_comm_all_reduce_end(comm.raw(), token.0, stream) })?;
@@ -351,6 +385,14 @@ pub fn all_reduce_rms_norm_fp16(
 #[inline]
 pub fn barrier(comm: &Comm, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_comm_barrier(comm.raw(), stream) })?;
+    Ok(())
+}
+
+/// Forgets where the peers of this rank keep their buffers, which some collectives ask for only once.
+/// Every rank has to call it when the buffers it used with `comm` are gone, before the first
+/// collective with new ones: an address can come back on one rank and move on another.
+pub fn forget_buffers(comm: &Comm) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_forget_buffers(comm.raw()) })?;
     Ok(())
 }
 
@@ -676,4 +718,66 @@ pub fn comm_1stage_push_rms_norm_f32_in(
 ) -> Result<()> {
     check(unsafe { ffi::onecat_comm_1stage_push_rms_norm_f32_in(comm.raw(), desc, stream) })?;
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct P2pMoeRouteSumAllReduceArgs {
+    pub down_slots_fp16: DevicePtr,
+    pub inv_perm: DevicePtr,
+    pub shared_out_fp16: DevicePtr,
+    pub out_fp32: DeviceMutPtr,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub top_k: i32,
+}
+
+#[inline]
+pub fn p2p_moe_route_sum_allreduce_fp32(
+    comm: &Comm,
+    args: &P2pMoeRouteSumAllReduceArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+            comm.raw(),
+            args.down_slots_fp16.as_ptr(),
+            args.inv_perm.as_typed_ptr::<i32>(),
+            args.shared_out_fp16.as_ptr(),
+            args.out_fp32.as_typed_mut_ptr::<f32>(),
+            args.num_tokens,
+            args.hidden_size,
+            args.top_k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Attempts the fused TP4 NVLink MoE route-sum + FP32 AllReduce; returns `Ok(true)` if executed,
+/// `Ok(false)` on `ONECAT_ERR_UNSUPPORTED` (caller falls back to route-sum + `all_reduce`), or
+/// `Err` on failure.
+#[inline]
+pub fn try_p2p_moe_route_sum_allreduce_fp32(
+    comm: &Comm,
+    args: &P2pMoeRouteSumAllReduceArgs,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe {
+        ffi::onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+            comm.raw(),
+            args.down_slots_fp16.as_ptr(),
+            args.inv_perm.as_typed_ptr::<i32>(),
+            args.shared_out_fp16.as_ptr(),
+            args.out_fp32.as_typed_mut_ptr::<f32>(),
+            args.num_tokens,
+            args.hidden_size,
+            args.top_k,
+            stream,
+        )
+    };
+    if st == OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
 }
