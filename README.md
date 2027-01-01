@@ -2,6 +2,47 @@
 
 **Fork of [1CatAI/1CatRT](https://github.com/1CatAI/1CatRT)** · [简体中文](README.zh-CN.md) · [Upstream issue #2317](https://github.com/1CatAI/1CatRT/issues/2317) · [License](LICENSE) · [Notices](NOTICE)
 
+## Agnes 3.1 Flash 42B · NVFP4 · V100 SXM2
+
+[Converter and measurements](https://github.com/yayamiao-lab/V100-Inference-Lab/tree/main/agnes) · [Pinned patch and build notes](https://github.com/yayamiao-lab/1CatRT-HybridCube-NVLink/blob/a068f705822265e3ccc78f41a0a5424043c0c25d/experiments/agnes/README.md) · [Issue #2514](https://github.com/1CatAI/1CatRT/issues/2514)
+
+Choose an NV2 pair for TP2 and order TP4 by NV2 pairs. Each GPU has 32 GB and ran with a 150 W limit and a 700 MHz cap. We used one request at a time, MTP3 and INT8 KV. Decode covers 12 short greedy requests at 32K capacity with thinking and prefix reuse off. The separate 12-prompt sampling run includes thinking time before visible text.
+
+| TP | Short decode (tok/s) | Median time to first visible text with xhigh (s) |
+|---|---:|---:|
+| TP2 | 144.24 | 39.315 |
+| TP4 | 204.62 | 28.445 |
+
+Layers 16–19 occur three times. All 192 repeated tensors matched. We keep 48 logical layers and independent state. Sharing only verified routed experts saves about 3.375 GiB in total.
+
+### Run Agnes from a default clone
+
+The default build keeps Qwen4. Agnes changes the model layout. Generate the mixed NVFP4 directory using the converter above. From the root of this fork, apply the experimental patch in a separate worktree. Use Linux, CUDA 12.9 and GCC 13. Keep builds and caches separate.
+
+```bash
+git fetch --no-tags origin refs/heads/experiments/agnes-3.1
+patchfile="$PWD/../agnes-cat.patch"
+git show a068f705822265e3ccc78f41a0a5424043c0c25d:experiments/agnes/agnes.patch > "$patchfile"
+git fetch --no-tags https://github.com/1CatAI/1CatRT.git b4283781a6c11da6f795e63c734fe75741a33426
+git worktree add --detach "../agnes-cat" b4283781a6c11da6f795e63c734fe75741a33426
+cd "../agnes-cat"
+git apply --check "$patchfile"
+git apply "$patchfile"
+```
+
+Build the SM70 backend and onecat CLI as in the pinned tree. Set ONECAT_BACKEND_LIB to the matching shared library. Pack each TP size separately. Use a fresh directory for each pack. For --model at serve time, copy the config, tokenizer resources, tokenizer-compat directory and templates from the quantized checkpoint to FRONT. Exclude tensor shards, their index, partial files and conversion receipts.
+
+```bash
+onecat pack --model "$NV" --tp 2 --out "$PACK2"
+ONECAT_AGNES_SHARE=1 ONECAT_BENCH_NO_PREFIX=1 onecat serve --model "$FRONT" --pack-dir "$PACK2" --tp 2 --devices 0,1 --served-name agnes --host 127.0.0.1 --port 8080 --kv-codec int8 --hicache-gb 0 --mtp-steps 3 --no-spec-dynamic --force-include-usage --gpu-memory-util 0.90 --max-context 1048576 --max-concurrency 1 --prefill-chunk 2048 --default-max-tokens 131072 --request-timeout-s 14400
+```
+
+For TP4, pack with --tp 4, use the new pack, --tp 4 --devices 0,1,2,3 and --gpu-memory-util 0.65.
+
+Send text to `/v1/chat/completions` with `model=agnes`, `reasoning_effort=xhigh`, `thinking_budget=65536` and `max_tokens=131072`. The 1,048,576 context includes output, which includes thinking. Reserving the full output leaves 917,504 tokens for rendered input. Long generations can repeat. The commands show the large capacity setup. The short rates above apply only at 32K. We checked the consolidated patch against the pinned tree. A clean rebuild has not been timed.
+
+## Qwen4-35B-A3B · Earlier tuning results
+
 Four V100s can be fully connected yet have different bandwidth between pairs. On the test system, two disjoint pairs had two NVLinks each. The other four edges had one link each. We placed the DCP2 peers on the faster edges, then reduced the number of warps participating in each synchronization step.
 
 **The default `main` branch includes the SM70 bulk-transfer changes.** A source build of this fork uses 64 threads per block with 1 MiB chunks on eligible transfers. Upstream binaries omit these changes. The four-GPU numbers below come from v2.1.0 experiments. See the report for validation of this port.

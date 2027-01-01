@@ -2,6 +2,47 @@
 
 **本仓库 Fork 自 [1CatAI/1CatRT](https://github.com/1CatAI/1CatRT)** · [English](README.md) · [上游 Issue #2317](https://github.com/1CatAI/1CatRT/issues/2317) · [许可证](LICENSE) · [第三方声明](NOTICE)
 
+## Agnes 3.1 Flash 42B · NVFP4 · V100 SXM2
+
+[量化工具与逐条实测](https://github.com/yayamiao-lab/V100-Inference-Lab/tree/main/agnes) · [固定版本补丁与构建说明](https://github.com/yayamiao-lab/1CatRT-HybridCube-NVLink/blob/a068f705822265e3ccc78f41a0a5424043c0c25d/experiments/agnes/README.md) · [Issue #2514](https://github.com/1CatAI/1CatRT/issues/2514)
+
+双卡选一对 NV2，四卡按双链路配对排列。每卡 32 GB、150 W、700 MHz 上限，单请求、MTP3、INT8 KV。解码取 32K 容量下 12 条关闭思考和前缀复用的贪心请求。首正文来自另一组 12 题采样，包含思考时间。
+
+| TP | 短请求解码 (tok/s) | xhigh 首正文中位数 (s) |
+|---|---:|---:|
+| TP2 | 144.24 | 39.315 |
+| TP4 | 204.62 | 28.445 |
+
+Agnes 的第 16–19 层连续出现三次。重复部分 192/192 个张量完全一致，仍执行 48 层，各层状态独立。只在核验后共享路由专家存储，共省约 3.375 GiB。
+
+### 从默认分支运行 Agnes
+
+默认构建保留 Qwen4。Agnes 改动了模型布局，请先按上面的量化说明生成 NVFP4，再从本 fork 根目录执行以下命令，将实验分支的补丁应用到独立工作树。使用 Linux、CUDA 12.9 和 GCC 13，单独保存构建和缓存。
+
+```bash
+git fetch --no-tags origin refs/heads/experiments/agnes-3.1
+patchfile="$PWD/../agnes-cat.patch"
+git show a068f705822265e3ccc78f41a0a5424043c0c25d:experiments/agnes/agnes.patch > "$patchfile"
+git fetch --no-tags https://github.com/1CatAI/1CatRT.git b4283781a6c11da6f795e63c734fe75741a33426
+git worktree add --detach "../agnes-cat" b4283781a6c11da6f795e63c734fe75741a33426
+cd "../agnes-cat"
+git apply --check "$patchfile"
+git apply "$patchfile"
+```
+
+按固定版本说明构建 SM70 后端和 onecat CLI，将 ONECAT_BACKEND_LIB 指向对应的动态库。NV 指向混合 NVFP4 目录，PACK2 指向新建的 TP2 包目录。将配置、分词器资源、tokenizer-compat 目录和模板复制到独立的 FRONT 目录，排除权重分片、索引、临时文件及转换记录。
+
+```bash
+onecat pack --model "$NV" --tp 2 --out "$PACK2"
+ONECAT_AGNES_SHARE=1 ONECAT_BENCH_NO_PREFIX=1 onecat serve --model "$FRONT" --pack-dir "$PACK2" --tp 2 --devices 0,1 --served-name agnes --host 127.0.0.1 --port 8080 --kv-codec int8 --hicache-gb 0 --mtp-steps 3 --no-spec-dynamic --force-include-usage --gpu-memory-util 0.90 --max-context 1048576 --max-concurrency 1 --prefill-chunk 2048 --default-max-tokens 131072 --request-timeout-s 14400
+```
+
+TP4 需要重新用 `--tp 4` 打包，启动时换用新包、`--tp 4 --devices 0,1,2,3` 和 `--gpu-memory-util 0.65`。
+
+向 `/v1/chat/completions` 发送文本请求，使用 `model=agnes`、`reasoning_effort=xhigh`、`thinking_budget=65536`、`max_tokens=131072`。上下文 1,048,576 包含输出，思考计入输出。保留全部输出时，渲染后输入最多 917,504 token。长生成有重复风险。以上命令演示大容量配置，短请求数据只适用于上述 32K 测试。合并后的补丁通过固定版本应用检查，未对全新构建重新计时。
+
+## Qwen4-35B-A3B · 原有调优记录
+
 四张 V100 虽然两两直连，带宽却有差别。测试机上有两对互不重叠的 GPU 各由两条 NVLink 相连，另外四条边各有一条。我们先让 DCP2 在双链路上交换数据，再减少每次同步需要参与的 warp 数。
 
 **默认分支 `main` 已包含 SM70 大块交换优化。** 从本仓库编译时默认每块 64 线程、分块 1 MiB。上游预编译包不含本修改。下表的四卡数据来自 v2.1.0 实验构建，当前移植版的验证范围见报告。
