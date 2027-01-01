@@ -1,0 +1,1133 @@
+--- a/crates/onecat-cli/src/main.rs
++++ b/crates/onecat-cli/src/main.rs
+@@ -479,5 +479,10 @@
+             })?;
+             let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
+-            let defaults = EngineConfig::default();
++            let mut defaults = EngineConfig::default();
++            // Repeated speed trials must not reuse the common Agnes system prompt on device.
++            if std::env::var("ONECAT_BENCH_NO_PREFIX").as_deref() == Ok("1") {
++                defaults.enable_prefix_cache = false;
++                eprintln!("[bench] prefix cache disabled");
++            }
+             if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
+                 let pre_cfg = EngineConfig {
+--- a/crates/onecat-engine/src/engine/mod.rs
++++ b/crates/onecat-engine/src/engine/mod.rs
+@@ -510,4 +510,8 @@
+     }
+
++    pub fn tokenizer_for_chat(&self) -> &OnecatTokenizer {
++        &self.tokenizer
++    }
++
+     pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {
+         let ids = self.prompt_tokens.encode_prompt(&self.tokenizer, text)?;
+--- a/crates/onecat-engine/src/request.rs
++++ b/crates/onecat-engine/src/request.rs
+@@ -68,4 +68,9 @@
+     /// token budgets stay exact without mutating state inside mask queries.
+     fn on_token_committed(&self, _token_id: i32) {}
++
++    /// A budget-only provider leaves the normal repetition guard enabled.
++    fn permits_loop_guard(&self) -> bool {
++        false
++    }
+
+     /// Returns `true` when this provider is guaranteed unconstrained for the next
+--- a/crates/onecat-engine/src/scheduler/commit.rs
++++ b/crates/onecat-engine/src/scheduler/commit.rs
+@@ -475,5 +475,5 @@
+             Some(FinishReason::Length)
+         } else if !seq.req.sampling.ignore_eos
+-            && seq.req.token_mask.is_none()
++            && seq.req.token_mask.as_ref().is_none_or(|m| m.permits_loop_guard())
+             && let Some((period, repeats)) =
+                 super::loop_guard::check_verbatim_loop(&seq.generated_tokens)
+--- a/crates/onecat-models/src/qwen4_moe/pack.rs
++++ b/crates/onecat-models/src/qwen4_moe/pack.rs
+@@ -218,4 +218,29 @@
+ }
+
++// Per invocation, one rank, no cache across sessions. Require identity of
++// the entire resolved six-pointer tuple before skipping an in-place write.
++#[derive(Default)]
++struct SharecatQpn {
++    owners: [Option<[u64; 6]>; 4],
++    reused: usize,
++}
++
++impl SharecatQpn {
++    fn reuse(&mut self, i: usize, ptrs: [u64; 6]) -> Result<bool> {
++        if !(16..28).contains(&i) {
++            return Ok(false);
++        }
++        anyhow::ensure!(!ptrs.contains(&0), "sharecat null expert pointer");
++        let slot = &mut self.owners[(i - 16) % 4];
++        if i < 20 {
++            *slot = Some(ptrs);
++            return Ok(false);
++        }
++        anyhow::ensure!(*slot == Some(ptrs), "sharecat inconsistent expert pointers layer {i}");
++        self.reused += 1;
++        Ok(true)
++    }
++}
++
+ /// Load-time NVFP4 MoE QPN2 / vec4-interleaved prepack + router/shared_up pack
+ /// for `Qwen4-35B-A3B-NVFP4` & `Flash-Next-NVFP4`. Always prepacks in-place via
+@@ -235,4 +260,14 @@
+     stream: OnecatStream,
+ ) -> Result<usize> {
++    let sharing = onecat_weights::WeightArena::sharecat_enabled() && layers.len() != 1;
++    if sharing {
++        anyhow::ensure!(
++            layers.len() == 48 && model_cfg.num_hidden_layers == 48
++            && model_cfg.architecture == "AgnesMoeForConditionalGeneration"
++            && model_cfg.moe_intermediate_size == 512 && num_experts == 256
++            && hidden_size == 2048 && matches!(moe_inter_local, 128 | 256),
++            "sharecat requires the 48-layer Agnes TP2/4 runtime geometry"
++        );
++    }
+     if hidden_size <= 0
+         || moe_inter_local <= 0
+@@ -274,6 +309,7 @@
+     let ws_buf = tmp_ws.as_ref().unwrap_or(d_workspace);
+     let mut packed_layers = 0usize;
+-
+-    for layer in layers {
++    let mut qpn = SharecatQpn::default();
++
++    for (i, layer) in layers.iter_mut().enumerate() {
+         if let MoeOrDenseMlp::Moe(ref mut moe) = layer.mlp
+             && let MoeExpertFormat::Nvfp4 {
+@@ -283,4 +319,6 @@
+                 w2_scales,
+                 ref mut layout,
++                w13_gscales,
++                w2_gscales,
+                 ref mut vec4_interleaved,
+                 ref qpn_w13_codes,
+@@ -290,4 +328,17 @@
+             } = moe.format
+         {
++            if sharing {
++                anyhow::ensure!(*layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
++                    "sharecat expected raw NVFP4");
++                if qpn.reuse(i, [
++                    w13_codes.as_u64(), w13_scales.as_u64(), w13_gscales.as_u64(),
++                    w2_codes.as_u64(), w2_scales.as_u64(), w2_gscales.as_u64(),
++                ])? {
++                    // Owner QPN writes are already enqueued on this same stream.
++                    // Layer-local layout only. Still pack its own router/shared_up.
++                    *layout = OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2;
++                    *vec4_interleaved = use_vec4;
++                }
++            }
+             if *layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW {
+                 let ws_c = DeviceMutPtr::from_buf(ws_buf);
+@@ -392,4 +443,9 @@
+     if tmp_ws.is_some() {
+         ops_mem::stream_sync(stream)?;
++    }
++    if sharing {
++        anyhow::ensure!(packed_layers == 48 && qpn.reused == 8,
++            "sharecat incomplete QPN initialization");
++        eprintln!("sharecat qpn logical=48 physical=40 aliases=8");
+     }
+     Ok(packed_layers)
+--- a/crates/onecat-plan/src/model_config.rs
++++ b/crates/onecat-plan/src/model_config.rs
+@@ -392,4 +392,19 @@
+         let layer_types =
+             parse_layer_types(root, text, num_hidden_layers, family, is_hybrid_qwen35)?;
++        if arch_lc == "agnesmoeforconditionalgeneration"
++            && (family != ModelFamily::Qwen4Moe
++                || num_hidden_layers != 48
++                || get_usize(text, "hc_count", 0) != 4
++                || layer_types.iter().enumerate().any(|(i, kind)| {
++                    let expected = if i % 4 == 3 {
++                        LayerKind::QsaAttention
++                    } else {
++                        LayerKind::LinearAttention
++                    };
++                    *kind != expected
++                }))
++        {
++            bail!("Agnes 3.1 Flash requires 48 layers (3 Delta + 1 QSA) and 4 HC streams");
++        }
+
+         let linear_num_key_heads = get_usize(text, "linear_num_key_heads", 16);
+@@ -594,4 +609,5 @@
+     } else if a.contains("qwen4")
+         || m.contains("qwen4")
++        || (a == "agnesmoeforconditionalgeneration" && m == "agnes_moe_text")
+         || ((a.contains("qwen3_5")
+             || a.contains("qwen3_6")
+@@ -742,4 +758,6 @@
+             let s = item.as_str().unwrap_or("full_attention");
+             let kind = match s {
++                "agnes_delta_attention" => LayerKind::LinearAttention,
++                "agnes_global_attention" => LayerKind::QsaAttention,
+                 "linear_attention" | "gdn" | "gdp" => LayerKind::LinearAttention,
+                 "full_attention" | "attention" | "sliding_attention" => LayerKind::FullAttention,
+--- a/crates/onecat-serve/src/chat_template.rs
++++ b/crates/onecat-serve/src/chat_template.rs
+@@ -221,4 +221,5 @@
+     env: Environment<'static>,
+     hf_template: Option<Environment<'static>>,
++    agnes: Option<(Environment<'static>, tokenizers::Tokenizer)>,
+     hf_uses_tool_call_id: bool,
+     /// The thinking-off efforts a checkpoint's template knows; `None` for the built-in ones,
+@@ -231,5 +232,70 @@
+ }
+
++// Only template literals introduce control IDs. Two adjacent separators
++// force a BPE boundary without emitting an ID (role LF, tool schemas, etc.).
++const SEP: char = '\u{fdd7}';
++const CONTROLS: [(&str, i32); 6] = [
++    ("<|im_start|>", 248045), ("<|im_end|>", 248046),
++    ("<tool_call>", 248058), ("</tool_call>", 248059),
++    ("<think>", 248068), ("</think>", 248069),
++];
++
+ impl ChatTemplateRenderer {
++    pub(crate) fn enable_agnes(&mut self, tok: &onecat_engine::OnecatTokenizer) -> anyhow::Result<()> {
++        let onecat_engine::OnecatTokenizer::HuggingFace(hf) = tok else {
++            anyhow::bail!("Agnes requires tokenizer-compat/tokenizer.json");
++        };
++        let env = self.hf_template.as_ref().ok_or_else(|| anyhow::anyhow!("missing Agnes template"))?;
++        let template = env.get_template("hf_chat")?;
++        let source = template.source();
++        anyhow::ensure!(source.contains("set identity_system = 'You are Agnes 3.1 Flash") && !source.contains(SEP));
++        let cut = format!("{SEP}{SEP}");
++        let mut marked = source
++            .replace(r"'\n\n'", &format!(r"'{cut}\n\n{cut}'"))
++            .replace(r"'\n'", &format!(r"'{cut}\n{cut}'"))
++            .replace(r"tool\n'", &format!(r"tool\n{cut}'"))
++            .replace(r"\n<|im_end|>", &format!(r"{cut}\n<|im_end|>"))
++            .replace(r"<tool_call>\n", &format!(r"<tool_call>\n{cut}"));
++        for (tag, id) in CONTROLS {
++            anyhow::ensure!(tok.token_to_id(tag) == Some(id as u32) && marked.contains(tag));
++            marked = marked.replace(tag, &format!("{SEP}{tag}{SEP}"));
++        }
++        let mut plain = (**hf).clone();
++        plain.with_added_vocabulary(tokenizers::AddedVocabulary::new());
++        self.agnes = Some((compile_hf(marked)?, plain));
++        Ok(())
++    }
++
++    pub(crate) fn render_openai(&self, msgs: &[TemplateMessage], opts: &RenderOptions<'_>)
++        -> Result<RenderedPrompt, String>
++    {
++        let Some((env, _)) = &self.agnes else { return self.render(msgs, opts); };
++        if crate::vision_input::has_media(msgs) { return self.render(msgs, opts); }
++        let ctx = self.build_context(msgs, opts);
++        if ctx.to_string().contains(SEP) {
++            return Err("Agnes chat reserves U+FDD7".into());
++        }
++        let text = env.get_template("hf_chat").and_then(|t| t.render(ctx)).map_err(render_error)?;
++        let implicit_thinking = text.trim_end_matches(SEP).ends_with("<think>");
++        Ok(RenderedPrompt { text, implicit_thinking, image_count: 0, message_order: None })
++    }
++
++    pub(crate) fn agnes_ids(&self, text: &str) -> Result<Option<Vec<i32>>, String> {
++        let Some((_, plain)) = &self.agnes else { return Ok(None); };
++        let mut ids = Vec::new();
++        for (i, part) in text.split(SEP).enumerate() {
++            if part.is_empty() { continue; }
++            if i % 2 == 1 {
++                let (_, id) = CONTROLS.iter().find(|(tag, _)| *tag == part)
++                    .ok_or("invalid Agnes control")?;
++                ids.push(*id);
++            } else {
++                let enc = plain.encode(part, false).map_err(|e| e.to_string())?;
++                ids.extend(enc.get_ids().iter().map(|&id| id as i32));
++            }
++        }
++        Ok(Some(ids))
++    }
++
+     /// Loads `chat_template`, `bos_token`, and `eos_token` from `<model_path>/tokenizer_config.json`
+     /// or `chat_template.jinja` (then the same files in `pack_dir`). The built-in family template
+@@ -307,4 +373,5 @@
+             env,
+             hf_template,
++            agnes: None,
+             hf_uses_tool_call_id,
+             known_off_efforts,
+--- a/crates/onecat-serve/src/chat_template_load.rs
++++ b/crates/onecat-serve/src/chat_template_load.rs
+@@ -36,8 +36,16 @@
+         let root: Value = serde_json::from_str(&read(&cfg_path)?)
+             .map_err(|e| format!("{} is not valid JSON: {e}", cfg_path.display()))?;
++        if root.get("tokenizer_class").and_then(Value::as_str) == Some("AgnesMoeTokenizer")
++            && !jinja_path.is_file()
++        {
++            let compat = dir.join("tokenizer-compat/chat_template.jinja");
++            template = Some(read(&compat)?);
++        }
+         bos_token = extract_special_token(root.get("bos_token"));
+         eos_token = extract_special_token(root.get("eos_token"));
+-        template = extract_chat_template_value(root.get("chat_template"))
+-            .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
++        if template.is_none() {
++            template = extract_chat_template_value(root.get("chat_template"))
++                .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
++        }
+     }
+     if template.is_none() && jinja_path.is_file() {
+--- a/crates/onecat-serve/src/lib.rs
++++ b/crates/onecat-serve/src/lib.rs
+@@ -139,5 +139,5 @@
+             resolve_arch_family_hint(family_str, &model_cfg.architecture, &model_cfg.model_type);
+         let cfg = engine.config();
+-        let chat_renderer = Arc::new(
++        let mut chat_renderer = Arc::new(
+             ChatTemplateRenderer::from_model_paths(
+                 &cfg.model_path,
+@@ -149,4 +149,9 @@
+             .map_err(anyhow::Error::msg)?,
+         );
++        if model_cfg.num_hidden_layers == 48
++            && model_cfg.architecture.eq_ignore_ascii_case("AgnesMoeForConditionalGeneration")
++        {
++            Arc::get_mut(&mut chat_renderer).unwrap().enable_agnes(engine.tokenizer_for_chat())?;
++        }
+         let parser_family = ParserFamily::detect(arch_hint, &served_name);
+         let vision_meta = VisionModelMetadata::from_model_dirs(&cfg.model_path, &cfg.pack_dir);
+--- a/crates/onecat-serve/src/openai.rs
++++ b/crates/onecat-serve/src/openai.rs
+@@ -35,5 +35,5 @@
+ use crate::otel::ActiveRequestSpan;
+ use crate::parsers::{
+-    OutputStreamParser, ToolParamSchemaIndex, bounded_preview,
++    OutputStreamParser, ToolParamSchemaIndex,
+     parse_complete_with_finish_stop_and_tools,
+ };
+@@ -49,4 +49,16 @@
+ pub use crate::openai_stream::ChatSseDriver;
+ pub use crate::openai_types::*;
++
++use crate::thinking_budget::ThinkingBudgetMask;
++
++const AGNES_OUTPUT: usize = 131_072;
++const AGNES_THINKING: usize = 65_536;
++
++fn agnes_limits(output: usize, budget: Option<usize>, opened: bool) -> (usize, Option<usize>) {
++    (
++        output.min(AGNES_OUTPUT),
++        opened.then(|| budget.unwrap_or(AGNES_THINKING).min(AGNES_THINKING)),
++    )
++}
+
+ pub async fn chat_completions_handler(
+@@ -91,4 +103,12 @@
+         req.thinking.as_ref(),
+     );
++    let cfg = state.engine.model_config();
++    let agnes = cfg.num_hidden_layers == 48
++        && cfg.architecture.eq_ignore_ascii_case("AgnesMoeForConditionalGeneration");
++    let enable_thinking = if agnes && req.thinking_token_budget == Some(0) {
++        Some(false)
++    } else {
++        enable_thinking
++    };
+     let prepared = match prepare_chat_prompt(
+         &state.chat_renderer,
+@@ -161,4 +181,20 @@
+         return bad_request(guard, msg);
+     }
++    let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
++    let (max_tokens, thinking_budget) = if agnes {
++        let opened = prompt_tokens.last() == Some(&248068);
++        if opened != implicit_thinking || (!opened && prompt_tokens.last() != Some(&248069)) {
++            return bad_request(guard, "unexpected Agnes generation prompt");
++        }
++        let limits = agnes_limits(max_tokens, thinking_budget, opened);
++        tracing::info!(
++            %req_id, prompt_len, max_context = state.engine.plan().max_context,
++            max_tokens = limits.0, thinking_budget = limits.1.unwrap_or(0),
++            stream = req.stream, "fullcat chat limits"
++        );
++        limits
++    } else {
++        (max_tokens, thinking_budget)
++    };
+     let return_token_ids = req.return_token_ids.unwrap_or(false);
+     let mut sampling = build_sampling_params_with_defaults(
+@@ -191,4 +227,5 @@
+     let req_timeout = state.ops.request_timeout();
+     let mut choice_specs = Vec::with_capacity(seeds.len());
++    let mut counters = Vec::new();
+     for seed in seeds {
+         let mut choice_sampling = sampling.clone();
+@@ -205,11 +242,23 @@
+             Err(err) => return bad_request(guard, err),
+         };
+-        let token_mask = wrap_thinking_budget(
+-            base_mask,
+-            thinking_budget,
+-            state.close_think_token,
+-            state.open_think_token,
+-            implicit_thinking,
+-        );
++        let token_mask = if agnes {
++            if let Some(limit) = thinking_budget {
++                let mask = Arc::new(ThinkingBudgetMask::agnes_chat(
++                    limit, base_mask, &req_id, choice_specs.len(),
++                ));
++                counters.push(mask.clone());
++                Some(mask as Arc<dyn onecat_engine::request::TokenMaskProvider>)
++            } else {
++                base_mask
++            }
++        } else {
++            wrap_thinking_budget(
++                base_mask,
++                thinking_budget,
++                state.close_think_token,
++                state.open_think_token,
++                implicit_thinking,
++            )
++        };
+         choice_specs.push((choice_sampling, token_mask));
+     }
+@@ -223,5 +272,4 @@
+     );
+
+-    let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+     let created = unix_now();
+     let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage)
+@@ -247,4 +295,5 @@
+             let driver =
+                 ChatSseDriver::new(req_id, model, created, include_usage, prompt_len, parser)
++                    .with_reasoning_counter(counters.pop())
+                     .with_return_token_ids(return_token_ids)
+                     .with_continuous_usage_stats(continuous_usage_stats)
+@@ -355,6 +404,5 @@
+                 model = %model,
+                 finish = ?finish,
+-                matched_stop = ?item.matched_stop.as_deref(),
+-                output = %bounded_preview(&item.full_text, 2048),
++                completion_tokens = item.completion_tokens,
+                 "model emitted a malformed tool call; no complete call was produced"
+             );
+@@ -364,5 +412,7 @@
+             return openai_error(StatusCode::INTERNAL_SERVER_ERROR, err.err_type, err.message);
+         }
+-        if let Some(ref reasoning) = parsed.reasoning {
++        if let Some(counter) = counters.get(index) {
++            reasoning_tokens_total += counter.reasoning_count();
++        } else if let Some(ref reasoning) = parsed.reasoning {
+             reasoning_tokens_total += state
+                 .engine
+--- a/crates/onecat-serve/src/openai_prompt.rs
++++ b/crates/onecat-serve/src/openai_prompt.rs
+@@ -336,5 +336,5 @@
+         input.chat_template_kwargs.as_ref(),
+     );
+-    let rendered = chat_renderer.render(
++    let rendered = chat_renderer.render_openai(
+         &tmpl_msgs,
+         &RenderOptions {
+@@ -417,10 +417,10 @@
+     } else {
+         let t_tok = Instant::now();
+-        let prompt_tokens = vision_input::vision_expand::encode_rendered_text_safe(
+-            &state.engine,
+-            &rendered.text,
+-            true,
+-        )
+-        .map_err(|e| e.to_string())?;
++        let prompt_tokens = match state.chat_renderer.agnes_ids(&rendered.text)? {
++            Some(ids) => ids,
++            None => vision_input::vision_expand::encode_rendered_text_safe(
++                &state.engine, &rendered.text, true,
++            ).map_err(|e| e.to_string())?,
++        };
+         span.record_tokenize(t_tok.elapsed());
+         Ok(EncodedChatPrompt {
+--- a/crates/onecat-serve/src/openai_stream.rs
++++ b/crates/onecat-serve/src/openai_stream.rs
+@@ -22,23 +22,6 @@
+ };
+ use crate::otel::ActiveRequestSpan;
+-use crate::parsers::{OutputStreamParser, ParsedEvent, bounded_preview};
+-
+-const OUTPUT_PREVIEW_MAX_BYTES: usize = 2048;
+-
+-fn append_output_preview(preview: &mut String, delta: &str) {
+-    if delta.is_empty() || preview.len() >= OUTPUT_PREVIEW_MAX_BYTES {
+-        return;
+-    }
+-    let remaining = OUTPUT_PREVIEW_MAX_BYTES - preview.len();
+-    if delta.len() <= remaining {
+-        preview.push_str(delta);
+-    } else {
+-        let mut end = remaining;
+-        while end > 0 && !delta.is_char_boundary(end) {
+-            end -= 1;
+-        }
+-        preview.push_str(&delta[..end]);
+-    }
+-}
++use crate::parsers::{OutputStreamParser, ParsedEvent};
++use crate::thinking_budget::ThinkingBudgetMask;
+
+ /// Pure SSE state machine for `/v1/chat/completions` streaming (unit-testable without GPU).
+@@ -62,5 +45,5 @@
+     pending_logprobs: Vec<Value>,
+     pending_token_ids: Vec<i32>,
+-    output_preview: String,
++    reasoning_counter: Option<Arc<ThinkingBudgetMask>>,
+     request_telemetry: Option<RequestTelemetry>,
+     max_context: Option<usize>,
+@@ -95,5 +78,5 @@
+             pending_logprobs: Vec::new(),
+             pending_token_ids: Vec::new(),
+-            output_preview: String::new(),
++            reasoning_counter: None,
+             request_telemetry: None,
+             max_context: None,
+@@ -104,4 +87,9 @@
+     pub fn set_request_telemetry(&mut self, telemetry: RequestTelemetry) {
+         self.request_telemetry = Some(telemetry);
++    }
++
++    pub(crate) fn with_reasoning_counter(mut self, counter: Option<Arc<ThinkingBudgetMask>>) -> Self {
++        self.reasoning_counter = counter;
++        self
+     }
+
+@@ -208,5 +196,4 @@
+         self.cached_tokens = self.cached_tokens.max(cached_tokens);
+         self.completion_tokens = completion_tokens;
+-        append_output_preview(&mut self.output_preview, text_delta);
+         if let Some(lp) = token_logprob {
+             self.pending_logprobs.push(lp);
+@@ -248,6 +235,5 @@
+                     model = %self.model,
+                     finish = ?fr,
+-                    matched_stop = ?matched_stop,
+-                    output = %bounded_preview(&self.output_preview, OUTPUT_PREVIEW_MAX_BYTES),
++                    completion_tokens,
+                     "model emitted a malformed tool call; no complete call was produced"
+                 );
+@@ -320,5 +306,6 @@
+             crate::openai_types::ContextUsage::new(self.prompt_tokens, self.completion_tokens, max)
+         }))
+-        .with_reasoning_tokens(self.reasoning_tokens)
++        .with_reasoning_tokens(self.reasoning_counter.as_ref()
++            .map_or(self.reasoning_tokens, |mask| mask.reasoning_count()))
+     }
+
+--- a/crates/onecat-serve/src/thinking_budget.rs
++++ b/crates/onecat-serve/src/thinking_budget.rs
+@@ -38,4 +38,5 @@
+     thinking_steps: AtomicUsize,
+     committed_tokens: AtomicUsize,
++    agnes_request: Option<(String, usize)>,
+ }
+
+@@ -63,5 +64,22 @@
+             thinking_steps: AtomicUsize::new(0),
+             committed_tokens: AtomicUsize::new(0),
+-        }
++            agnes_request: None,
++        }
++    }
++
++    // enable_agnes verifies both control IDs against the loaded tokenizer.
++    pub(crate) fn agnes_chat(
++        budget: usize,
++        inner: Option<Arc<dyn TokenMaskProvider>>,
++        request: &str,
++        choice: usize,
++    ) -> Self {
++        let mut mask = Self::new(budget, 248069, "</think>", true, inner);
++        mask.agnes_request = Some((request.to_owned(), choice));
++        mask
++    }
++
++    pub(crate) fn reasoning_count(&self) -> usize {
++        self.thinking_steps.load(Ordering::Acquire)
+     }
+
+@@ -85,4 +103,9 @@
+     fn effective_phase(&self, prefix: &str) -> u8 {
+         let p = self.phase.load(Ordering::Acquire);
++        // Only committed control IDs change phase in Agnes. Never scan the growing
++        // decoded prefix for literal text on every token of a 64K thought.
++        if self.agnes_request.is_some() {
++            return p;
++        }
+         if p == THINK_PHASE_CLOSED || prefix.contains(self.close_tag) {
+             return THINK_PHASE_CLOSED;
+@@ -148,5 +171,25 @@
+ }
+
++impl Drop for ThinkingBudgetMask {
++    fn drop(&mut self) {
++        if let Some((req_id, choice)) = &self.agnes_request {
++            let reasoning = self.reasoning_count();
++            let closed = self.phase.load(Ordering::Acquire) == THINK_PHASE_CLOSED;
++            tracing::info!(
++                %req_id, choice = *choice, thinking_budget = self.budget_tokens,
++                reasoning_tokens = reasoning, closed,
++                closed_at_limit = closed && reasoning == self.budget_tokens,
++                committed_tokens = self.committed_tokens.load(Ordering::Acquire),
++                "fullcat chat commits"
++            );
++        }
++    }
++}
++
+ impl TokenMaskProvider for ThinkingBudgetMask {
++    fn permits_loop_guard(&self) -> bool {
++        self.agnes_request.is_some() && self.inner.is_none()
++    }
++
+     fn set_pending_tokens(&self, tokens: &[u32]) {
+         if let Some(inner) = &self.inner {
+--- a/crates/onecat-weights/Cargo.toml
++++ b/crates/onecat-weights/Cargo.toml
+@@ -14,2 +14,3 @@
+ onecat-ops.workspace = true
+ onecat-plan.workspace = true
++ring = "0.17.14"
+--- a/crates/onecat-weights/src/auto_pack/detect.rs
++++ b/crates/onecat-weights/src/auto_pack/detect.rs
+@@ -401,4 +401,5 @@
+     if arch.contains("qwen4")
+         || mt.contains("qwen4")
++        || (arch == "agnesmoeforconditionalgeneration" && mt == "agnes_moe_text")
+         || ((arch.contains("qwen3_5")
+             || arch.contains("qwen3_6")
+--- a/crates/onecat-weights/src/loader.rs
++++ b/crates/onecat-weights/src/loader.rs
+@@ -4,4 +4,7 @@
+ // Balanced pread + posix_fadvise(SEQUENTIAL) + conditional DONTNEED (<32 GiB host RAM)
+ // + double-buffered PinnedRing H2D + NVLink P2P broadcast + in-arena GPU QPN2 repacking.
++
++#[path = "sharecat.rs"]
++mod sharecat;
+
+ use std::collections::HashMap;
+@@ -112,6 +115,11 @@
+     /// Check every local shard before starting any NVLink broadcasts.
+     pub fn validate_pack(dir: &Path, tp: usize, pp: usize, stage: usize) -> Result<()> {
++        let mut prefix = None;
++        let mut shards = Vec::new();
+         for rank in 0..tp {
+             let path = Self::rank_file_path(dir, rank);
++            let before = Self::sharecat_enabled()
++                .then(|| std::fs::metadata(&path))
++                .transpose()?;
+             let (_, h) = OnecwHeader::open(&path)?;
+             if (
+@@ -128,4 +136,14 @@
+                 );
+             }
++            if let Some(before) = before {
++                let (shard, current) = sharecat::prepare(path, before, &h, rank, tp)?;
++                if prefix.replace(current).is_some_and(|p| p != current) {
++                    bail!("sharecat inconsistent broadcast prefix or flags across ranks");
++                }
++                shards.push(shard);
++            }
++        }
++        if !shards.is_empty() {
++            sharecat::preflight(shards)?;
+         }
+         Ok(())
+@@ -166,4 +184,8 @@
+         let mut checks = PayloadChecks::new(&manifest, &skips, header.data_bytes, &path)?;
+
++        // PayloadChecks retains the original disk offsets even for discarded copies.
++        let mut sharing = Self::sharecat_enabled()
++            .then(|| sharecat::Plan::new(&mut manifest, &header, &skips))
++            .transpose()?;
+         let arena_bytes = manifest.arena_bytes as usize;
+         let arena = sess.alloc_buffer(arena_bytes).with_context(|| {
+@@ -206,4 +228,5 @@
+             let n_threads = opts.loader_threads.clamp(1, 32);
+
++            let mut discard = Vec::new();
+             let mut done = 0usize;
+             while done < file_data_bytes {
+@@ -215,5 +238,16 @@
+                 };
+                 let file_off = header.data_offset + done as u64;
+-                let (slot_idx, host_ptr) = ring.acquire()?;
++                let at = arena_dst_base_offset + done - shift as usize;
++                let (this_len, dst) = match &sharing {
++                    Some(plan) => plan.window(at as u64, this_len)?,
++                    None => (this_len, Some(at as u64)),
++                };
++                let (slot_idx, host_ptr) = if dst.is_some() {
++                    ring.acquire()?
++                } else {
++                    // No pinned slot is acquired or submitted for a duplicate.
++                    discard.resize(this_len, 0u8);
++                    (0, discard.as_mut_ptr())
++                };
+
+                 // Balanced pread directly into the acquired pinned host buffer, hashed on arrival.
+@@ -234,7 +268,14 @@
+                 }
+
+-                let dst_off = arena_dst_base_offset + done - shift as usize;
+-                let dst_dev = DeviceMutPtr::from_buf_offset(&arena, dst_off);
+-                ops_mem::pinned_ring_submit_h2d(&ring, slot_idx, dst_dev, this_len, copy_stream)?;
++                if let Some(plan) = &mut sharing {
++                    // SAFETY: checks.pread filled this range. Neither buffer has
++                    // been submitted to the copy stream or released yet.
++                    let bytes = unsafe { std::slice::from_raw_parts(host_ptr, this_len) };
++                    plan.feed(at as u64, bytes)?;
++                }
++                if let Some(dst_off) = dst {
++                    let dst_dev = DeviceMutPtr::from_buf_offset(&arena, dst_off as usize);
++                    ops_mem::pinned_ring_submit_h2d(&ring, slot_idx, dst_dev, this_len, copy_stream)?;
++                }
+                 done += this_len;
+             }
+@@ -254,4 +295,7 @@
+                 }
+             }
++        }
++        if let Some(plan) = sharing {
++            plan.finish(rank, "loaded")?;
+         }
+         let pread_h2d_s = t_io.elapsed().as_secs_f64();
+--- a/crates/onecat-weights/src/pack_qwen4.rs
++++ b/crates/onecat-weights/src/pack_qwen4.rs
+@@ -263,4 +263,12 @@
+     })?;
+     copy_support_files_with_compat(model_dir, out_dir)?;
++    if spec.arch.eq_ignore_ascii_case("AgnesMoeForConditionalGeneration")
++        && !model_dir.join("chat_template.jinja").is_file()
++    {
++        fs::copy(
++            model_dir.join("tokenizer-compat/chat_template.jinja"),
++            out_dir.join("chat_template.jinja"),
++        )?;
++    }
+
+     let total_disk_bytes: u64 = stats.iter().map(|s| s.file_bytes).sum();
+@@ -317,4 +325,7 @@
+         .unwrap_or("Qwen4MoeForConditionalGeneration")
+         .to_string();
++    if arch.eq_ignore_ascii_case("AgnesMoeForConditionalGeneration") {
++        onecat_plan::ModelConfig::from_json_value(&root)?;
++    }
+     let num_layers = req_u(text, "num_hidden_layers")?;
+     let hidden_size = req_u(text, "hidden_size")?;
+@@ -343,5 +354,7 @@
+                 .map(|v| {
+                     let s = v.as_str().unwrap_or("full_attention");
+-                    if s == "qwen_sparse_attention" {
++                    if s == "agnes_delta_attention" {
++                        "linear_attention".to_string()
++                    } else if matches!(s, "qwen_sparse_attention" | "agnes_global_attention") {
+                         "full_attention".to_string()
+                     } else {
+--- /dev/null
++++ b/crates/onecat-weights/src/sharecat.rs
+@@ -0,0 +1,396 @@
++// Opt-in, rank-local, PP1 Agnes NVFP4 arena compaction.
++// Coordinates here are arena offsets *after* the ordinary vision removal,
++// but before removing any repeated experts. The on-disk file is unchanged.
++use super::*;
++use crate::format::{ONECW_TENSOR_ALIGN, OnecwTensorMeta};
++use anyhow::ensure;
++use ring::digest::{Context as Sha, SHA256};
++use std::{fs::File, os::unix::fs::FileExt, sync::OnceLock};
++
++impl WeightArena {
++    pub fn sharecat_enabled() -> bool {
++        static ENABLED: OnceLock<bool> = OnceLock::new();
++        *ENABLED.get_or_init(|| {
++            std::env::var_os("ONECAT_AGNES_SHARE").as_deref() == Some(std::ffi::OsStr::new("1"))
++        })
++    }
++}
++
++struct Part {
++    name: String,
++    lo: u64,
++    hi: u64,
++    next: u64,
++    slot: usize, // layer-major 0..72. Slots 0..24 own the shared bytes.
++    removed_after: u64,
++    sha: Sha,
++}
++
++pub(super) struct Plan {
++    parts: Vec<Part>,
++    pub(super) saved: u64,
++    end: u64,
++}
++
++const AGNES: (i64, i64, i64) = (256, 2048, 512);
++
++fn specs(
++    (e, h, inter): (i64, i64, i64),
++    tp: u32,
++) -> Vec<(String, &'static str, &'static str, Vec<i64>, u64)> {
++    let local = inter / tp as i64;
++    let mut specs = Vec::new();
++    for (proj, n, k) in [("w13", 2 * local, h), ("w2", h, local)] {
++        let bytes = (e * n * k) as u64;
++        specs.push((
++            format!("{proj}.weight_packed"),
++            "nvfp4_e2m1",
++            "nvfp4_raw",
++            vec![e, n, k / 2],
++            bytes / 2,
++        ));
++        specs.push((
++            format!("{proj}.weight_scale"),
++            "fp8_e4m3",
++            "nvfp4_raw",
++            vec![e, n, k / 16],
++            bytes / 16,
++        ));
++        specs.push((
++            format!("{proj}.weight_scale_2"),
++            "fp32",
++            "row_major",
++            vec![e],
++            (e * 4) as u64,
++        ));
++    }
++    specs
++}
++
++impl Plan {
++    pub(super) fn new(
++        m: &mut OnecwManifest,
++        h: &OnecwHeader,
++        skips: &[(u64, u64)],
++    ) -> Result<Self> {
++        Self::build(m, h, skips, AGNES)
++    }
++
++    fn build(
++        m: &mut OnecwManifest,
++        h: &OnecwHeader,
++        skips: &[(u64, u64)],
++        geometry: (i64, i64, i64),
++    ) -> Result<Self> {
++        let base = m.file_data_offset_in_arena;
++        let omitted = h.flags & ONECW_FLAG_REPLICATED_OMITTED != 0 && h.rank != 0;
++        ensure!(
++            m.format == "1cw_v1"
++                && m.model_arch == "AgnesMoeForConditionalGeneration"
++                && matches!(h.tp_size, 2 | 4)
++                && h.rank < h.tp_size
++                && h.world_size == h.tp_size
++                && h.pp_size == 1
++                && h.reserved == 0
++                && h.flags & !ONECW_FLAG_REPLICATED_OMITTED == 0
++                && (m.rank, m.world_size, m.tp_size, m.pp_size)
++                    == (h.rank, h.world_size, h.tp_size, 1)
++                && h.manifest_fnv64 != 0
++                && h.data_bytes == m.data_bytes
++                && base == if omitted { m.replicated_bytes } else { 0 },
++            "sharecat requires an original Agnes NVFP4 TP2/4 PP1 rank"
++        );
++        let skipped: u64 = skips.iter().map(|(lo, hi)| hi - lo).sum();
++        ensure!(
++            h.data_bytes
++                .checked_sub(skipped)
++                .and_then(|v| v.checked_add(base))
++                == Some(m.arena_bytes)
++                && m.replicated_bytes <= m.arena_bytes
++                && m.arena_bytes <= isize::MAX as u64,
++            "sharecat: inconsistent payload length"
++        );
++        let mut by_name = HashMap::new();
++        let mut sorted: Vec<&OnecwTensorMeta> = m.tensors.iter().collect();
++        sorted.sort_by_key(|t| t.offset);
++        let mut end = 0;
++        for t in sorted {
++            let hi = t.offset.checked_add(t.nbytes).context("tensor end")?;
++            ensure!(
++                by_name.insert(t.name.as_str(), t).is_none()
++                    && t.nbytes > 0
++                    && t.offset >= end
++                    && t.offset % ONECW_TENSOR_ALIGN == 0
++                    && hi <= m.arena_bytes
++                    && if t.replicated {
++                        hi <= m.replicated_bytes
++                    } else {
++                        t.offset >= m.replicated_bytes
++                    },
++                "sharecat duplicate, overlapping or misplaced tensor {}",
++                t.name
++            );
++            end = hi;
++        }
++        let mut parts = Vec::new();
++        let specs = specs(geometry, h.tp_size);
++        ensure!(
++            by_name
++                .keys()
++                .filter(|s| s.starts_with("layers.") && s.contains(".mlp.experts."))
++                .count()
++                == 48 * 6,
++            "sharecat requires exactly six routed NVFP4 entries per layer"
++        );
++        for i in 0..48 {
++            for (suffix, dtype, layout, shape, nbytes) in &specs {
++                let name = format!("layers.{i}.mlp.experts.{suffix}");
++                let t = by_name
++                    .get(name.as_str())
++                    .with_context(|| format!("missing {name}"))?;
++                ensure!(
++                    !t.replicated
++                        && t.dtype == *dtype
++                        && t.layout == *layout
++                        && t.shape == *shape
++                        && t.nbytes == *nbytes
++                        && t.global_scale.to_bits() == 1f32.to_bits(),
++                    "sharecat invalid routed expert metadata {name}"
++                );
++                if (16..28).contains(&i) {
++                    parts.push(Part {
++                        name,
++                        lo: t.offset,
++                        hi: t.offset + t.nbytes,
++                        next: t.offset,
++                        slot: parts.len(),
++                        removed_after: 0,
++                        sha: Sha::new(&SHA256),
++                    });
++                }
++            }
++        }
++        // Remove only actual aligned bytes. Leave any tail and padding allocated.
++        parts.sort_by_key(|p| p.lo);
++        let mut owners = [0u64; 24];
++        let mut saved = 0;
++        for p in &mut parts {
++            if p.slot < 24 {
++                owners[p.slot] = p.lo - saved;
++            } else {
++                let n = p.hi - p.lo;
++                saved += n - n % ONECW_TENSOR_ALIGN;
++            }
++            p.removed_after = saved;
++        }
++        for t in &mut m.tensors {
++            let idx = parts.partition_point(|p| p.hi <= t.offset);
++            if let Some(p) = parts.get(idx).filter(|p| p.lo == t.offset && p.slot >= 24) {
++                t.offset = owners[p.slot % 24];
++            } else if idx != 0 {
++                t.offset -= parts[idx - 1].removed_after;
++            }
++        }
++        m.arena_bytes -= saved;
++        Ok(Self {
++            parts,
++            saved,
++            end: m.arena_bytes,
++        })
++    }
++
++    // A piece never crosses an expert boundary. None means host verification only.
++    pub(super) fn window(&self, at: u64, max: usize) -> Result<(usize, Option<u64>)> {
++        let i = self.parts.partition_point(|p| p.hi <= at);
++        let shift = if i == 0 {
++            0
++        } else {
++            self.parts[i - 1].removed_after
++        };
++        let mut len = max;
++        if let Some(p) = self.parts.get(i) {
++            if at < p.lo {
++                len = len.min((p.lo - at) as usize);
++            } else {
++                len = len.min((p.hi - at) as usize);
++                if p.slot >= 24 {
++                    return Ok((len, None));
++                }
++            }
++        }
++        let dst = at.checked_sub(shift).context("sharecat offset underflow")?;
++        ensure!(
++            len > 0 && dst + len as u64 <= self.end,
++            "sharecat destination overflow"
++        );
++        Ok((len, Some(dst)))
++    }
++
++    pub(super) fn feed(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
++        let i = self.parts.partition_point(|p| p.hi <= at);
++        if let Some(p) = self.parts.get_mut(i).filter(|p| p.lo <= at) {
++            p.feed(at, bytes)?;
++        }
++        Ok(())
++    }
++
++    pub(super) fn finish(self, rank: usize, phase: &str) -> Result<()> {
++        let mut hashes = [[0u8; 32]; 72];
++        for p in &self.parts {
++            ensure!(p.next == p.hi, "sharecat incomplete {}", p.name);
++            hashes[p.slot].copy_from_slice(p.sha.clone().finish().as_ref());
++        }
++        for p in &self.parts {
++            ensure!(
++                hashes[p.slot] == hashes[p.slot % 24],
++                "sharecat rank {rank} SHA-256 mismatch {} vs layer {}",
++                p.name,
++                16 + p.slot % 24 / 6
++            );
++        }
++        eprintln!(
++            "sharecat {phase} rank={rank} verified=72 aliases=48 saved_bytes={} arena_bytes={}",
++            self.saved, self.end
++        );
++        Ok(())
++    }
++}
++
++impl Part {
++    fn feed(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
++        ensure!(
++            at == self.next && at + bytes.len() as u64 <= self.hi,
++            "sharecat stream order {}",
++            self.name
++        );
++        self.sha.update(bytes);
++        self.next += bytes.len() as u64;
++        Ok(())
++    }
++}
++
++pub(super) struct Shard {
++    path: PathBuf,
++    before: std::fs::Metadata,
++    file: File,
++    data_offset: u64,
++    base: u64,
++    plan: Plan,
++}
++
++// Fail closed on observable writes or replacement, including changes to ranks
++// whose workers finished early. Never use stat as a substitute for reading.
++impl Shard {
++    fn check_file(&self) -> Result<()> {
++        use std::os::unix::fs::MetadataExt;
++        let stamp = |m: &std::fs::Metadata| {
++            (
++                m.dev(),
++                m.ino(),
++                m.len(),
++                m.mtime(),
++                m.mtime_nsec(),
++                m.ctime(),
++                m.ctime_nsec(),
++            )
++        };
++        let expected = stamp(&self.before);
++        ensure!(
++            stamp(&self.file.metadata()?) == expected
++                && stamp(&std::fs::metadata(&self.path)?) == expected,
++            "sharecat changed shard {}",
++            self.path.display()
++        );
++        Ok(())
++    }
++}
++
++pub(super) fn prepare(
++    path: PathBuf,
++    before: std::fs::Metadata,
++    header: &OnecwHeader,
++    rank: usize,
++    tp: usize,
++) -> Result<(Shard, (u64, u64))> {
++    let (file, h, mut m) = OnecwFile::read_metadata(&path)?;
++    ensure!(
++        h.rank as usize == rank
++            && h.tp_size as usize == tp
++            && h == *header
++            && h.data_offset.checked_add(h.data_bytes) == Some(file.metadata()?.len()),
++        "sharecat wrong shard or file length"
++    );
++    let plan = Plan::new(&mut m, &h, &[])?;
++    let shard = Shard {
++        path,
++        before,
++        file,
++        data_offset: h.data_offset,
++        base: m.file_data_offset_in_arena,
++        plan,
++    };
++    shard.check_file()?;
++    Ok((shard, (m.replicated_bytes, h.flags as u64)))
++}
++
++// All ranks share one bounded queue. Each job owns a whole tensor's SHA
++// context. No chunk digest concatenation or aliased writes to the plans.
++fn scan(shards: &mut [Shard], threads: usize) -> Result<()> {
++    let mut jobs = Vec::new();
++    for s in shards {
++        for p in &mut s.plan.parts {
++            jobs.push((&s.file, s.data_offset, s.base, p));
++        }
++    }
++    // Large packed tensors first to avoid a long final serial tail.
++    jobs.sort_by_key(|(_, _, _, p)| std::cmp::Reverse(p.hi - p.lo));
++    let queue = std::sync::Mutex::new(jobs.into_iter());
++    let worker = || -> Result<()> {
++        let mut buf = vec![0u8; 1024 * 1024];
++        loop {
++            let job = queue
++                .lock()
++                .map_err(|_| anyhow::anyhow!("sharecat queue poisoned"))?
++                .next();
++            let Some((file, offset, base, p)) = job else {
++                return Ok(());
++            };
++            let mut at = p.lo;
++            while at < p.hi {
++                let len = buf.len().min((p.hi - at) as usize);
++                file.read_exact_at(&mut buf[..len], offset + (at - base))
++                    .with_context(|| format!("sharecat reading {}", p.name))?;
++                p.feed(at, &buf[..len])?;
++                at += len as u64;
++            }
++        }
++    };
++    std::thread::scope(|scope| -> Result<()> {
++        let mut handles = Vec::new();
++        for _ in 1..threads {
++            handles.push(std::thread::Builder::new().spawn_scoped(scope, worker)?);
++        }
++        let mut result = worker();
++        for handle in handles {
++            let joined = handle
++                .join()
++                .map_err(|_| anyhow::anyhow!("sharecat worker panicked"))?;
++            result = result.and(joined);
++        }
++        result
++    })
++}
++
++// Check all ranks before workers enter any collective. The actual loading pass
++// independently hashes the pinned source and every discarded byte again.
++pub(super) fn preflight(mut shards: Vec<Shard>) -> Result<()> {
++    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
++    scan(&mut shards, threads)?;
++    for s in &shards {
++        s.check_file()?;
++    }
++    for (rank, s) in shards.into_iter().enumerate() {
++        s.plan.finish(rank, "preflight")?;
++    }
++    Ok(())
++}
